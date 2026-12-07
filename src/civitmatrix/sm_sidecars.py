@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -164,6 +165,26 @@ def preserve_cached_publisher(
     if len(matches) != 1:
         return candidate
     return {**candidate, "AuthorUsername": next(iter(matches.values()))}
+
+
+def write_cm_info(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Save remote metadata without replacing Stability Matrix's user-owned block."""
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        # Keep the existing ability to rebuild missing or unreadable JSON.
+        current = None
+    result = dict(payload)
+    if isinstance(current, dict):
+        # SM 2.17 stores categories and scan opt-out here. Read the whole block
+        # at save time, not from an earlier API lookup's snapshot. It's the
+        # user's damn data, including fields we don't understand yet.
+        if "User" in current:
+            result["User"] = current["User"]
+        else:
+            result.pop("User", None)
+    path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
 
 
 def build_cm_info(

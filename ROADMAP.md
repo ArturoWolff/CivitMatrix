@@ -15,12 +15,13 @@ v1.0 packages everything below as the first stable release:
 - [x] v0.5 SM helpers (`--update-only`, `--sm-parity`, `--import-sm-manifest`, refresh hints)  
 - [x] QoL bandwidth / rate limits (`DOWNLOAD_RATE_LIMIT_MBS` / `--download-rate-limit`)
 
-Deferred post-1.0: Translations.
+Translations started after 1.0; see the status below.
 
 ## v0.1 — shipped
 
 - [x] Cross-platform CLI (`python -m civitmatrix`, `run.sh`, `run.ps1`)
 - [x] Stability Matrix–native sidecars (`.cm-info.json` + preview; `SourceUrl` + `.swarm.json` with `modelspec.architecture` for SwarmUI)
+- [x] Preserve Stability Matrix 2.17 user metadata (`User` block) across download and heal sidecar rewrites
 - [x] Preview extension from content (JPEG / PNG / WebP / MP4, …)
 - [x] BLAKE3 / version skip + resume
 - [x] `failed.jsonl` + `manifest.jsonl` (with `sortHints`)
@@ -111,7 +112,15 @@ From [Maintenance Report - August 2026](docs/superpowers/reports/Maintenance-Rep
 - [x] Bandwidth / rate limits (`DOWNLOAD_RATE_LIMIT_MBS` / `--download-rate-limit`)  
 - [x] Listing cache (opt-in page blobs; `--use-listing-cache` / `--refresh-listing`)  
 - [x] Better Windows path UX (Browse/UI path separators)  
-- [ ] Translations (deferred post-1.0)
+
+## Translations — in progress
+
+- [x] Mexican Spanish (`es-MX`): browser language selector, navigation, and main download screen
+- [x] Japanese (`ja`): navigation and main download screen
+- [x] Russian (`ru`): navigation and main download screen
+- [x] French (`fr`): navigation and main download screen
+- [ ] Directories, Logs, and built-in help in all four locales
+- [ ] CLI and application diagnostics
 
 ---
 

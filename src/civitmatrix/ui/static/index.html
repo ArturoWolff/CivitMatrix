@@ -11,20 +11,29 @@
     <div class="titlebar">
       <span>CivitMatrix</span>
       <span class="controls">
-        <button type="button" title="Minimize" disabled>_</button>
-        <button type="button" title="Maximize" disabled>□</button>
-        <button type="button" title="Close" onclick="window.close()">X</button>
+        <button type="button" title="Minimize" data-i18n-title="window.minimize" disabled>_</button>
+        <button type="button" title="Maximize" data-i18n-title="window.maximize" disabled>□</button>
+        <button type="button" title="Close" data-i18n-title="window.close" onclick="window.close()">X</button>
       </span>
     </div>
     <div class="nav">
-      <label><input type="radio" name="view" value="main" checked /> Main</label>
-      <label><input type="radio" name="view" value="directories" /> Directories</label>
-      <label><input type="radio" name="view" value="logs" /> Logs</label>
+      <label><input type="radio" name="view" value="main" checked /> <span data-i18n="nav.main">Main</span></label>
+      <label><input type="radio" name="view" value="directories" /> <span data-i18n="nav.directories">Directories</span></label>
+      <label><input type="radio" name="view" value="logs" /> <span data-i18n="nav.logs">Logs</span></label>
       <span class="nav-spacer"></span>
-      <label class="field theme-field">Theme
-        <select id="fTheme" title="Theme switcher (Win95 default; Modern stub)">
+      <label class="field"><span data-i18n="nav.language">Language</span>
+        <select id="fLanguage">
+          <option value="en" lang="en" selected>English</option>
+          <option value="es-MX" lang="es-MX">Español (México)</option>
+          <option value="ja" lang="ja">日本語</option>
+          <option value="ru" lang="ru">Русский</option>
+          <option value="fr" lang="fr">Français</option>
+        </select>
+      </label>
+      <label class="field theme-field"><span data-i18n="nav.theme">Theme</span>
+        <select id="fTheme" title="Theme switcher (Win95 default; Modern stub)" data-i18n-title="nav.themeTitle">
           <option value="win95" selected>Win95</option>
-          <option value="modern">Modern (stub)</option>
+          <option value="modern" data-i18n="nav.modern">Modern (stub)</option>
         </select>
       </label>
     </div>
@@ -32,70 +41,70 @@
       <!-- MAIN: queue + filters + run -->
       <section id="view-main" class="view active">
         <div class="row">
-          <label class="field">Type
-            <select id="fType" title="All = no type filter (every model type)">
-              <option value="All">All</option>
-              <option value="AestheticGradient">Aesthetic Gradient</option>
+          <label class="field"><span data-i18n="filter.type">Type</span>
+            <select id="fType" title="All = no type filter (every model type)" data-i18n-title="filter.typeTitle">
+              <option value="All" data-i18n="filter.all">All</option>
+              <option value="AestheticGradient" data-i18n="type.gradient">Aesthetic Gradient</option>
               <option value="Checkpoint">Checkpoint</option>
               <option value="CLIP">CLIP</option>
               <option value="CLIPVision">CLIP Vision</option>
               <option value="Controlnet">Controlnet</option>
-              <option value="Detection">Detection</option>
+              <option value="Detection" data-i18n="type.detection">Detection</option>
               <option value="DoRA">DoRA</option>
-              <option value="Hypernetwork">Hypernetwork</option>
+              <option value="Hypernetwork" data-i18n="type.hypernetwork">Hypernetwork</option>
               <option value="LORA" selected>LoRA</option>
               <option value="LoCon">LyCORIS</option>
-              <option value="MotionModule">Motion</option>
-              <option value="Other">Other</option>
+              <option value="MotionModule" data-i18n="type.motion">Motion</option>
+              <option value="Other" data-i18n="filter.other">Other</option>
               <option value="Poses">Poses</option>
-              <option value="TextEncoder">Text Encoder</option>
+              <option value="TextEncoder" data-i18n="type.encoder">Text Encoder</option>
               <option value="TextualInversion">Embedding</option>
               <option value="UNet">UNet</option>
-              <option value="Upscaler">Upscaler</option>
+              <option value="Upscaler" data-i18n="type.upscaler">Upscaler</option>
               <option value="VAE">VAE</option>
-              <option value="VisionLanguage">Vision Language</option>
+              <option value="VisionLanguage" data-i18n="type.visionLanguage">Vision Language</option>
               <option value="LLM">VLM</option>
-              <option value="Wildcards">Wildcards</option>
-              <option value="Workflows">Workflows</option>
+              <option value="Wildcards" data-i18n="type.wildcards">Wildcards</option>
+              <option value="Workflows" data-i18n="type.workflows">Workflows</option>
             </select>
           </label>
-          <label class="field">Base
-            <select id="fBase" class="wide" title="All = no base-model filter">
-              <option value="All">All</option>
+          <label class="field"><span data-i18n="filter.base">Base</span>
+            <select id="fBase" class="wide" title="All = no base-model filter" data-i18n-title="filter.baseTitle">
+              <option value="All" data-i18n="filter.all">All</option>
               <option value="Anima" selected>Anima</option>
             </select>
           </label>
-          <label class="field">Sort
-            <select id="fSort" title="REST API sort values (not site Meilisearch keys)">
-              <option selected>Highest Rated</option>
-              <option>Most Downloaded</option>
-              <option>Most Liked</option>
-              <option>Most Discussed</option>
-              <option>Most Collected</option>
-              <option>Most Images</option>
-              <option>Newest</option>
-              <option>Oldest</option>
+          <label class="field"><span data-i18n="filter.sort">Sort</span>
+            <select id="fSort" title="REST API sort values (not site Meilisearch keys)" data-i18n-title="filter.sortTitle">
+              <option value="Highest Rated" data-i18n="sort.rated" selected>Highest Rated</option>
+              <option value="Most Downloaded" data-i18n="sort.downloaded">Most Downloaded</option>
+              <option value="Most Liked" data-i18n="sort.liked">Most Liked</option>
+              <option value="Most Discussed" data-i18n="sort.discussed">Most Discussed</option>
+              <option value="Most Collected" data-i18n="sort.collected">Most Collected</option>
+              <option value="Most Images" data-i18n="sort.images">Most Images</option>
+              <option value="Newest" data-i18n="sort.newest">Newest</option>
+              <option value="Oldest" data-i18n="sort.oldest">Oldest</option>
             </select>
           </label>
           <label class="field"><input id="fNsfw" type="checkbox" checked /> NSFW</label>
         </div>
         <div class="row">
           <label class="field">Checkpoint
-            <select id="fCheckpoint" title="All = no Merge/Trained filter">
-              <option value="All" selected>All</option>
-              <option value="Merge">Merge</option>
-              <option value="Trained">Trained</option>
+            <select id="fCheckpoint" title="All = no Merge/Trained filter" data-i18n-title="filter.checkpointTitle">
+              <option value="All" data-i18n="filter.all" selected>All</option>
+              <option value="Merge" data-i18n="filter.merge">Merge</option>
+              <option value="Trained" data-i18n="filter.trained">Trained</option>
             </select>
           </label>
-          <label class="field">Updated from
-            <input id="fUpdatedFrom" type="date" title="Inclusive start (empty = no lower bound)" />
+          <label class="field"><span data-i18n="filter.updatedFrom">Updated from</span>
+            <input id="fUpdatedFrom" type="date" title="Inclusive start (empty = no lower bound)" data-i18n-title="filter.updatedFromTitle" />
           </label>
-          <label class="field">Updated to
-            <input id="fUpdatedTo" type="date" title="Inclusive end (empty = no upper bound)" />
+          <label class="field"><span data-i18n="filter.updatedTo">Updated to</span>
+            <input id="fUpdatedTo" type="date" title="Inclusive end (empty = no upper bound)" data-i18n-title="filter.updatedToTitle" />
           </label>
-          <label class="field">Format
-            <select id="fFormat" title="All = no file-format filter">
-              <option value="All" selected>All</option>
+          <label class="field"><span data-i18n="filter.format">Format</span>
+            <select id="fFormat" title="All = no file-format filter" data-i18n-title="filter.formatTitle">
+              <option value="All" data-i18n="filter.all" selected>All</option>
               <option value="SafeTensor">Safe Tensor</option>
               <option value="PickleTensor">Pickle Tensor</option>
               <option value="Pt">Pt</option>
@@ -103,50 +112,50 @@
               <option value="ONNX">ONNX</option>
               <option value="Core ML">Core ML</option>
               <option value="Diffusers">Diffusers</option>
-              <option value="Other">Other</option>
+              <option value="Other" data-i18n="filter.other">Other</option>
             </select>
           </label>
         </div>
         <div class="row">
-          <label class="field">Category
-            <select id="fCategory" class="wide" title="All = no category filter">
-              <option value="All" selected>All</option>
-              <option>Action</option>
-              <option>Animal</option>
-              <option>Assets</option>
-              <option>Background</option>
-              <option>Base Model</option>
-              <option>Buildings</option>
-              <option>Celebrity</option>
-              <option>Character</option>
-              <option>Clothing</option>
-              <option>Concept</option>
-              <option>Objects</option>
-              <option>Poses</option>
-              <option>Style</option>
-              <option>Tool</option>
-              <option>Vehicle</option>
+          <label class="field"><span data-i18n="filter.category">Category</span>
+            <select id="fCategory" class="wide" title="All = no category filter" data-i18n-title="filter.categoryTitle">
+              <option value="All" data-i18n="filter.all" selected>All</option>
+              <option value="Action" data-i18n="category.action">Action</option>
+              <option value="Animal" data-i18n="category.animal">Animal</option>
+              <option value="Assets" data-i18n="category.assets">Assets</option>
+              <option value="Background" data-i18n="category.background">Background</option>
+              <option value="Base Model" data-i18n="category.base">Base Model</option>
+              <option value="Buildings" data-i18n="category.buildings">Buildings</option>
+              <option value="Celebrity" data-i18n="category.celebrity">Celebrity</option>
+              <option value="Character" data-i18n="category.character">Character</option>
+              <option value="Clothing" data-i18n="category.clothing">Clothing</option>
+              <option value="Concept" data-i18n="category.concept">Concept</option>
+              <option value="Objects" data-i18n="category.objects">Objects</option>
+              <option value="Poses" data-i18n="category.poses">Poses</option>
+              <option value="Style" data-i18n="category.style">Style</option>
+              <option value="Tool" data-i18n="category.tool">Tool</option>
+              <option value="Vehicle" data-i18n="category.vehicle">Vehicle</option>
             </select>
           </label>
-          <label class="field">Users
-            <input id="fUsers" type="text" placeholder="ArturoWolff, needsmoney" class="wide" title="Comma-separated creator usernames (no @)" />
+          <label class="field"><span data-i18n="filter.users">Users</span>
+            <input id="fUsers" type="text" placeholder="ArturoWolff, needsmoney" class="wide" title="Comma-separated creator usernames (no @)" data-i18n-title="filter.usersTitle" />
           </label>
-          <label class="field">Users deny
-            <input id="fUsersDeny" type="text" placeholder="spamuser, …" class="wide" title="Comma creators to exclude" />
+          <label class="field"><span data-i18n="filter.usersDeny">Users deny</span>
+            <input id="fUsersDeny" type="text" placeholder="spamuser, …" class="wide" title="Comma creators to exclude" data-i18n-title="filter.usersDenyTitle" />
           </label>
         </div>
         <div class="row">
-          <label class="field" title="Minimum downloadCount (0 = any)">Min DL
+          <label class="field" title="Minimum downloadCount (0 = any)" data-i18n-title="filter.minDownloadsTitle"><span data-i18n="filter.minDownloads">Min DL</span>
             <input id="fMinDl" type="number" min="0" value="0" style="width:72px" />
           </label>
-          <label class="field" title="Minimum thumbsUpCount / likes (0 = any)">Min likes
+          <label class="field" title="Minimum thumbsUpCount / likes (0 = any)" data-i18n-title="filter.minLikesTitle"><span data-i18n="filter.minLikes">Min likes</span>
             <input id="fMinLikes" type="number" min="0" value="0" style="width:72px" />
           </label>
-          <label class="field" title="Every version must match Base (drop multi-base)">
-            <input id="fBaseOnly" type="checkbox" /> Base only
+          <label class="field" title="Every version must match Base (drop multi-base)" data-i18n-title="filter.baseOnlyTitle">
+            <input id="fBaseOnly" type="checkbox" /> <span data-i18n="filter.baseOnly">Base only</span>
           </label>
-          <label class="field">Max NSFW lvl
-            <select id="fMaxNsfw" title="Cap model.nsfwLevel (empty = no cap)">
+          <label class="field"><span data-i18n="filter.maxNsfw">Max NSFW lvl</span>
+            <select id="fMaxNsfw" title="Cap model.nsfwLevel (empty = no cap)" data-i18n-title="filter.maxNsfwTitle">
               <option value="" selected>—</option>
               <option value="1">1</option>
               <option value="2">2</option>
@@ -156,49 +165,49 @@
               <option value="32">32</option>
             </select>
           </label>
-          <label class="field">Preset
-            <input id="fPresetName" type="text" placeholder="name" style="width:100px" title="logs/filter-presets/NAME.json" />
+          <label class="field"><span data-i18n="filter.preset">Preset</span>
+            <input id="fPresetName" type="text" placeholder="name" data-i18n-placeholder="filter.presetName" style="width:100px" title="logs/filter-presets/NAME.json" />
           </label>
-          <button type="button" id="btnPresetLoad" title="Load preset into form">Load</button>
-          <button type="button" id="btnPresetSave" title="Save current filters as preset">Save</button>
+          <button type="button" id="btnPresetLoad" title="Load preset into form" data-i18n-title="filter.loadTitle" data-i18n="filter.load">Load</button>
+          <button type="button" id="btnPresetSave" title="Save current filters as preset" data-i18n-title="filter.saveTitle" data-i18n="filter.save">Save</button>
         </div>
         <div class="row">
-          <label class="field">Tags include
-            <input id="fTagInc" class="tag" type="text" placeholder="empty = all · character, anime, detailed" title="Comma tags the model must have at least one of. Leave empty to include all tags." />
+          <label class="field"><span data-i18n="filter.includeTags">Tags include</span>
+            <input id="fTagInc" class="tag" type="text" placeholder="empty = all · character, anime, detailed" title="Comma tags the model must have at least one of. Leave empty to include all tags." data-i18n-placeholder="filter.includeTagsHint" data-i18n-title="filter.includeTagsTitle" />
           </label>
-          <label class="field">Tags exclude
-            <input id="fTagExc" class="tag" type="text" placeholder="empty = none · nsfw, gore, lowres" title="Comma tags to exclude. Leave empty to exclude none." />
+          <label class="field"><span data-i18n="filter.excludeTags">Tags exclude</span>
+            <input id="fTagExc" class="tag" type="text" placeholder="empty = none · nsfw, gore, lowres" title="Comma tags to exclude. Leave empty to exclude none." data-i18n-placeholder="filter.excludeTagsHint" data-i18n-title="filter.excludeTagsTitle" />
           </label>
         </div>
         <div class="row">
-          <button type="button" class="primary" id="btnPopulate">Populate</button>
+          <button type="button" class="primary" id="btnPopulate" data-i18n="preview.load">Populate</button>
           <span id="matchInfo" class="muted">matches: 0 · selected: all</span>
-          <label class="field">Preview max
-            <input id="fMax" type="number" value="500" min="0" max="50000" style="width:72px" title="0 = no preview cap. Does NOT limit downloads when Download all is checked." />
+          <label class="field"><span data-i18n="preview.max">Preview max</span>
+            <input id="fMax" type="number" value="500" min="0" max="50000" style="width:72px" title="0 = no preview cap. Does NOT limit downloads when Download all is checked." data-i18n-title="preview.maxTitle" />
           </label>
-          <label class="field" title="Full catalog matching filters (not limited by preview max). Uncheck to download only checked rows + version picks.">
-            <input id="fDownloadAll" type="checkbox" checked /> Download all matching filters
+          <label class="field" title="Full catalog matching filters (not limited by preview max). Uncheck to download only checked rows + version picks." data-i18n-title="preview.downloadAllTitle">
+            <input id="fDownloadAll" type="checkbox" checked /> <span data-i18n="preview.downloadAll">Download all matching filters</span>
           </label>
-          <label class="field" title="Also write SwarmUI *.swarm.json (off by default; SM .cm-info.json always written)">
-            <input id="fWriteSwarm" type="checkbox" /> Write SwarmUI .swarm.json
+          <label class="field" title="Also write SwarmUI *.swarm.json (off by default; SM .cm-info.json always written)" data-i18n-title="preview.swarmTitle">
+            <input id="fWriteSwarm" type="checkbox" /> <span data-i18n="preview.swarm">Write SwarmUI .swarm.json</span>
           </label>
         </div>
         <div class="row search-bar">
-          <label class="field grow" title="Filter loaded preview rows (client-side; does not re-fetch)">Search
-            <input id="tableSearch" type="text" class="wide" placeholder="name, id, or creator…" />
+          <label class="field grow" title="Filter loaded preview rows (client-side; does not re-fetch)" data-i18n-title="preview.searchTitle"><span data-i18n="preview.search">Search</span>
+            <input id="tableSearch" type="text" class="wide" placeholder="name, id, or creator…" data-i18n-placeholder="preview.searchHint" />
           </label>
-          <button type="button" id="btnClearSearch" title="Clear search">Clear</button>
+          <button type="button" id="btnClearSearch" title="Clear search" data-i18n-title="preview.clearTitle" data-i18n="preview.clear">Clear</button>
           <span id="searchCount" class="muted">Showing 0 of 0</span>
         </div>
         <div class="list-wrap">
           <table class="models">
             <thead>
               <tr>
-                <th><input type="checkbox" id="chkAll" checked title="Toggle all" /></th>
-                <th>Model</th>
-                <th>Creator</th>
-                <th>Version</th>
-                <th>Size</th>
+                <th><input type="checkbox" id="chkAll" checked title="Toggle all" data-i18n-title="preview.toggleAll" /></th>
+                <th data-i18n="preview.model">Model</th>
+                <th data-i18n="preview.creator">Creator</th>
+                <th data-i18n="preview.version">Version</th>
+                <th data-i18n="preview.size">Size</th>
               </tr>
             </thead>
             <tbody id="modelBody"></tbody>
@@ -208,20 +217,20 @@
           <strong id="runPhase">Status: IDLE</strong>
           <span id="runCurrent" class="muted"></span>
           <span id="runCounts" class="muted"></span>
-          <div class="progress" title="progress"><span id="progBar"></span></div>
-          <label class="field" title="Only download when a newer version exists than installed (needs CLI --update-only)">
-            <input id="fUpdateOnly" type="checkbox" /> Update only
+          <div class="progress" title="progress" data-i18n-title="run.progress"><span id="progBar"></span></div>
+          <label class="field" title="Only download when a newer version exists than installed (needs CLI --update-only)" data-i18n-title="run.updateOnlyTitle">
+            <input id="fUpdateOnly" type="checkbox" /> <span data-i18n="run.updateOnly">Update only</span>
           </label>
-          <button type="button" class="primary" id="btnStart">Start</button>
-          <button type="button" id="btnPause">Pause</button>
-          <button type="button" id="btnResume">Resume</button>
-          <button type="button" id="btnCancel">Cancel</button>
-          <button type="button" id="btnRetryResume" title="Retry retryable failures (Range resume for partials)">Retry failed + resume</button>
+          <button type="button" class="primary" id="btnStart" data-i18n="run.start">Start</button>
+          <button type="button" id="btnPause" data-i18n="run.pause">Pause</button>
+          <button type="button" id="btnResume" data-i18n="run.resume">Resume</button>
+          <button type="button" id="btnCancel" data-i18n="run.cancel">Cancel</button>
+          <button type="button" id="btnRetryResume" title="Retry retryable failures (Range resume for partials)" data-i18n-title="run.retryTitle" data-i18n="run.retry">Retry failed + resume</button>
         </div>
       </section>
 
       <!-- DIRECTORIES: settings + SM paths -->
-      <section id="view-directories" class="view">
+      <section id="view-directories" class="view" lang="en">
         <p class="hint">Output folders (Stability Matrix layout). LORA path is also written to <code>LORA_DIR</code> in <code>.env</code> on Save.</p>
         <div class="row" style="margin-bottom:8px">
           <label class="field">Models root
@@ -247,7 +256,7 @@
       </section>
 
       <!-- LOGS: console + failures + help -->
-      <section id="view-logs" class="view">
+      <section id="view-logs" class="view" lang="en">
         <div class="row panel">
           <span id="logJob">Job: —</span>
           <span id="logFails" class="muted">Failures (retryable): 0</span>
@@ -308,6 +317,7 @@
       <span id="bindLabel">127.0.0.1</span>
     </div>
   </div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

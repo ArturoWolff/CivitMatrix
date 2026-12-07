@@ -35,6 +35,7 @@ CivitMatrix:
 2. Picks the newest version that matches your base model
 3. Downloads weights into your SM Models folder
 4. Writes **SM-native sidecars**: `.cm-info.json` (with `SourceUrl`) + preview (extension matches real media type); optional `.swarm.json` with `--write-swarm` / `WRITE_SWARM=1`
+   Existing Stability Matrix 2.17 `User` metadata (including categories) is preserved when CivitMatrix rewrites a sidecar.
 5. Skips what you already have; logs failures for later retries
 6. Opens a **local Win95 batch UI** by default (`127.0.0.1`) and exposes a **live control plane** (`job.json`, cancel / pause / status) for long CLI runs
 
@@ -107,6 +108,8 @@ python -m civitmatrix --help
 ```
 
 Then refresh Stability Matrix’s model index (or restart SM) to see green **Installed** labels.
+
+In the browser UI, choose **Español (México)**, **日本語**, **Русский**, or **Français** from the **Language** menu to translate the main download screen. English is the default; the browser remembers your choice. The CLI is still in English.
 
 ---
 

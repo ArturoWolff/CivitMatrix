@@ -1,6 +1,7 @@
 /* CivitMatrix Win95 UI */
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
+const t = uiLocale.text;
 
 let models = [];
 let failRowsAll = [];
@@ -10,6 +11,8 @@ const FAIL_DISPLAY_MAX = 2000;
 let eventCursor = 0;
 let lastPct = 0;
 let uiRunAlive = false;
+let currentPhase = "IDLE";
+let fallbackModelId = null;
 const THEME_KEY = "civitmatrix.theme";
 const DIR_KEYS = [
   "LORA",
@@ -65,8 +68,16 @@ const SM_SUBDIRS = {
 
 let uiToken = "";
 
+let statusText = () => t("status.ready", "Ready.");
+
 function setStatus(msg) {
+  statusText = () => msg;
   $("#statusMsg").textContent = msg;
+}
+
+function setMessage(key, english, values) {
+  statusText = () => t(key, english, typeof values === "function" ? values() : values);
+  $("#statusMsg").textContent = statusText();
 }
 
 async function ensureToken() {
@@ -184,7 +195,7 @@ function applyPresetToForm(p) {
 async function loadFilterPreset() {
   const name = ($("#fPresetName").value || "").trim();
   if (!name) {
-    setStatus("Enter a preset name to load.");
+    setMessage("status.presetLoadName", "Enter a preset name to load.");
     return;
   }
   try {
@@ -194,7 +205,7 @@ async function loadFilterPreset() {
       return;
     }
     applyPresetToForm(data);
-    setStatus(`Loaded preset “${name}”.`);
+    setMessage("status.presetLoaded", "Loaded preset “{name}”.", { name });
   } catch (e) {
     setStatus(String(e.message || e));
   }
@@ -203,7 +214,7 @@ async function loadFilterPreset() {
 async function saveFilterPreset() {
   const name = ($("#fPresetName").value || "").trim();
   if (!name) {
-    setStatus("Enter a preset name to save.");
+    setMessage("status.presetSaveName", "Enter a preset name to save.");
     return;
   }
   try {
@@ -218,7 +229,7 @@ async function saveFilterPreset() {
       setStatus(data.error);
       return;
     }
-    setStatus(`Saved preset “${name}”.`);
+    setMessage("status.presetSaved", "Saved preset “{name}”.", { name });
   } catch (e) {
     setStatus(String(e.message || e));
   }
@@ -250,10 +261,10 @@ function versionCellHtml(m) {
   const id = m.id;
   return `<div class="ver-cell" data-id="${id}">
     <div class="ver-mode">
-      <label><input type="radio" name="vm-${id}" value="latest" checked /> latest</label>
-      <label><input type="radio" name="vm-${id}" value="pick" ${vers.length ? "" : "disabled"} /> pick…</label>
+      <label><input type="radio" name="vm-${id}" value="latest" checked /> <span data-i18n="preview.latest">latest</span></label>
+      <label><input type="radio" name="vm-${id}" value="pick" ${vers.length ? "" : "disabled"} /> <span data-i18n="preview.pick">pick…</span></label>
     </div>
-    <select class="ver" data-id="${id}" multiple size="${Math.min(4, Math.max(2, vers.length || 2))}" disabled title="Ctrl/Cmd-click for multiple versions">${opts || "<option disabled>(no versions)</option>"}</select>
+    <select class="ver" data-id="${id}" multiple size="${Math.min(4, Math.max(2, vers.length || 2))}" disabled title="Ctrl/Cmd-click for multiple versions" data-i18n-title="preview.pickTitle">${opts || '<option disabled value="" data-i18n="preview.noVersions">(no versions)</option>'}</select>
   </div>`;
 }
 
@@ -322,6 +333,7 @@ function renderModels() {
       <td class="size-cell" data-id="${m.id}">${rowSizeLabel(m, ["latest"])}</td>`;
     body.appendChild(tr);
   }
+  uiLocale.apply(body);
   applyTableSearch();
   updateSelectedLabel();
 }
@@ -338,16 +350,16 @@ function applyTableSearch() {
   }
   const total = rows.length;
   const el = $("#searchCount");
-  if (el) el.textContent = `Showing ${shown} of ${total}`;
+  if (el) el.textContent = t("preview.showing", "Showing {shown} of {total}", { shown, total });
 }
 
 function updateSelectedLabel() {
   const checks = $$(".rowchk");
   const on = checks.filter((c) => c.checked).length;
   const all = checks.length;
-  const label = all && on === all ? "all" : String(on);
-  const trunc = models._truncated ? " (preview truncated — Start still downloads ALL if checked)" : "";
-  $("#matchInfo").textContent = `preview: ${all}${trunc} · selected: ${label}`;
+  const selection = all && on === all ? t("preview.selectionAll", "all") : String(on);
+  const note = models._truncated ? t("preview.truncated", " (preview truncated — Start still downloads ALL if checked)") : "";
+  $("#matchInfo").textContent = t("preview.summary", "preview: {total}{note} · selected: {selection}", { total: all, note, selection });
 }
 
 function collectSelection() {
@@ -373,7 +385,7 @@ function applyTheme(name) {
 }
 
 async function populate() {
-  setStatus("Populating…");
+  setMessage("status.loading", "Populating…");
   $("#btnPopulate").disabled = true;
   try {
     const data = await api("/api/populate", {
@@ -384,9 +396,10 @@ async function populate() {
     models = data.items || [];
     models._truncated = !!data.truncated;
     renderModels();
-    setStatus(`Populated ${models.length} model(s).`);
+    const count = models.length;
+    setMessage(count === 1 ? "status.loadedOne" : "status.loadedMany", "Populated {count} model(s).", { count });
   } catch (e) {
-    setStatus(`Populate failed: ${e.message}`);
+    setMessage("status.previewFailed", "Populate failed: {error}", { error: e.message });
   } finally {
     $("#btnPopulate").disabled = false;
   }
@@ -401,13 +414,13 @@ function resetLogTail() {
 
 async function startRun() {
   if (uiRunAlive) {
-    setStatus("A run is already active.");
+    setMessage("status.active", "A run is already active.");
     return;
   }
   const downloadAll = $("#fDownloadAll").checked;
   const selection = downloadAll ? [] : collectSelection();
   if (!downloadAll && !selection.length) {
-    setStatus("Nothing selected. Check rows or enable Download all matching filters.");
+    setMessage("status.noSelection", "Nothing selected. Check rows or enable Download all matching filters.");
     return;
   }
   const body = {
@@ -419,40 +432,41 @@ async function startRun() {
     updateOnly: $("#fUpdateOnly")?.checked || false,
   };
   resetLogTail();
-  setStatus(
-    downloadAll
-      ? "Starting full-catalog run (all matching filters)…"
-      : `Starting run for ${selection.length} selected model(s)…`
-  );
+  if (downloadAll) {
+    setMessage("status.startingAll", "Starting full-catalog run (all matching filters)…");
+  } else {
+    setMessage("status.startingSelection", "Starting run for {count} selected model(s)…", { count: selection.length });
+  }
   try {
     const data = await api("/api/run", { method: "POST", body: JSON.stringify(body) });
     if (data.error || data.ok === false) throw new Error(data.error || "spawn failed");
     uiRunAlive = true;
     $("#btnStart").disabled = true;
-    setStatus(`Run started (pid ${data.pid}). Watch Status / Console.`);
+    setMessage("status.started", "Run started (pid {pid}). Watch Status / Console.", { pid: data.pid });
   } catch (e) {
     uiRunAlive = false;
     $("#btnStart").disabled = false;
-    setStatus(`Start failed: ${e.message}`);
+    setMessage("status.startFailed", "Start failed: {error}", { error: e.message });
   }
 }
 
-async function controlAction(path, label) {
-  setStatus(`${label}…`);
+async function controlAction(path, label, actionKey) {
+  const action = () => t(actionKey, label);
+  setMessage("status.controlWorking", "{action}…", () => ({ action: action() }));
   try {
     const data = await api(path, { method: "POST" });
     if (data.error) throw new Error(data.error);
     const code = data.exitCode != null ? ` exit=${data.exitCode}` : "";
     const pid = data.pid != null ? ` pid=${data.pid}` : "";
     const msg = data.message ? ` ${data.message}` : "";
-    setStatus(`${label} ok.${code}${pid}${msg}`);
+    setMessage("status.controlOk", "{action} ok.{details}", () => ({ action: action(), details: code + pid + msg }));
   } catch (e) {
-    setStatus(`${label} failed: ${e.message}`);
+    setMessage("status.controlFailed", "{action} failed: {error}", () => ({ action: action(), error: e.message }));
   }
 }
 
 async function retryFailedResume() {
-  setStatus("Retrying failed (resume partials)…");
+  setMessage("status.retrying", "Retrying failed (resume partials)…");
   try {
     const data = await api("/api/retry-failed", {
       method: "POST",
@@ -462,11 +476,11 @@ async function retryFailedResume() {
     uiRunAlive = true;
     $("#btnStart").disabled = true;
     resetLogTail();
-    setStatus(`Retry+resume started (pid ${data.pid}). Watch Status / Console.`);
+    setMessage("status.retryStarted", "Retry+resume started (pid {pid}). Watch Status / Console.", { pid: data.pid });
   } catch (e) {
     uiRunAlive = false;
     $("#btnStart").disabled = false;
-    setStatus(`Retry failed: ${e.message}`);
+    setMessage("status.retryFailed", "Retry failed: {error}", { error: e.message });
   }
 }
 
@@ -689,24 +703,34 @@ async function categorizeLibrary(apply) {
   }
 }
 
+function renderRunLabels() {
+  const phase = t(`phase.${currentPhase}`, currentPhase);
+  $("#runPhase").textContent = t("run.status", "Status: {phase}", { phase });
+  if (fallbackModelId != null) {
+    $("#runCurrent").textContent = t("run.model", "model {id}", { id: fallbackModelId });
+  }
+}
+
 async function pollStatus() {
   try {
     const st = await api("/api/status");
     const job = st.job;
     const phase = job ? job.phase || "—" : "IDLE";
     const phaseUp = String(phase).toUpperCase();
-    $("#runPhase").textContent = `Status: ${phaseUp}`;
+    currentPhase = phaseUp;
     const counts = (job && job.counts) || {};
     $("#runCounts").textContent = Object.keys(counts)
       .map((k) => `${k}=${counts[k]}`)
       .join("  ");
     const cur = job && job.current;
     if (cur && (cur.modelName || cur.modelId != null)) {
-      const name = cur.modelName || `model ${cur.modelId}`;
-      $("#runCurrent").textContent = name;
+      fallbackModelId = cur.modelName ? null : cur.modelId;
+      if (cur.modelName) $("#runCurrent").textContent = cur.modelName;
     } else if (phaseUp === "DONE" || phaseUp === "CANCELLED" || phaseUp === "ERROR") {
+      fallbackModelId = null;
       $("#runCurrent").textContent = "";
     }
+    renderRunLabels();
     let pct = cur && cur.pct != null ? Number(cur.pct) : null;
     if (pct == null) {
       if (phaseUp === "DONE") pct = 100;
@@ -783,6 +807,7 @@ async function loadBaseModels() {
     const all = document.createElement("option");
     all.value = "All";
     all.textContent = "All";
+    all.dataset.i18n = "filter.all";
     sel.appendChild(all);
     for (const name of list) {
       const opt = document.createElement("option");
@@ -790,6 +815,7 @@ async function loadBaseModels() {
       opt.textContent = name;
       sel.appendChild(opt);
     }
+    uiLocale.apply(sel);
     if (prev === "All" || [...sel.options].some((o) => o.value === prev)) {
       sel.value = prev;
     } else if (list.includes("Anima")) {
@@ -798,11 +824,18 @@ async function loadBaseModels() {
       sel.value = "All";
     }
   } catch (e) {
-    setStatus(`Base model list: ${e.message}`);
+    setMessage("status.baseList", "Base model list: {error}", { error: e.message });
   }
 }
 
 function wire() {
+  uiLocale.wire(() => {
+    // Change copy in place; rebuilding the rows would throw away the user's version picks.
+    applyTableSearch();
+    updateSelectedLabel();
+    renderRunLabels();
+    $("#statusMsg").textContent = statusText();
+  });
   wireNav();
   try {
     applyTheme(localStorage.getItem(THEME_KEY) || "win95");
@@ -815,9 +848,9 @@ function wire() {
   $("#btnPresetLoad").addEventListener("click", () => loadFilterPreset());
   $("#btnPresetSave").addEventListener("click", () => saveFilterPreset());
   $("#btnStart").addEventListener("click", startRun);
-  $("#btnPause").addEventListener("click", () => controlAction("/api/pause", "Pause"));
-  $("#btnResume").addEventListener("click", () => controlAction("/api/resume", "Resume"));
-  $("#btnCancel").addEventListener("click", () => controlAction("/api/cancel", "Cancel"));
+  $("#btnPause").addEventListener("click", () => controlAction("/api/pause", "Pause", "run.pause"));
+  $("#btnResume").addEventListener("click", () => controlAction("/api/resume", "Resume", "run.resume"));
+  $("#btnCancel").addEventListener("click", () => controlAction("/api/cancel", "Cancel", "run.cancel"));
   $("#btnRetry").addEventListener("click", retryFailedResume);
   $("#btnRetryResume").addEventListener("click", retryFailedResume);
   $("#btnHeal").addEventListener("click", healLibrary);

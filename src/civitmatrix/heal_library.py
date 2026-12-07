@@ -324,6 +324,11 @@ def _model_from_version_payload(version: dict[str, Any]) -> dict[str, Any]:
 def _write_sidecar(path: Path, payload: dict[str, Any], *, dry_run: bool) -> None:
     if dry_run:
         return
+    if path.name.endswith(".cm-info.json"):
+        from civitmatrix.sm_sidecars import write_cm_info
+
+        write_cm_info(path, payload)
+        return
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 

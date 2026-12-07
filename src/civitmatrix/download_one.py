@@ -34,7 +34,7 @@ from civitmatrix.indexer import (
 from civitmatrix.job_state import JobState
 from civitmatrix.logging_io import RunLogger, utc_now
 from civitmatrix.preview_media import finalize_preview_file, pick_preview_url
-from civitmatrix.sm_sidecars import build_cm_info, build_swarm_json, sort_hints_from_tags
+from civitmatrix.sm_sidecars import build_cm_info, build_swarm_json, sort_hints_from_tags, write_cm_info
 from civitmatrix.verify_blake3 import (
     remote_blake3_from_file_info,
     verify_weight_blake3,
@@ -813,7 +813,7 @@ def process_one(
                 data, _ = survivor
                 if stale_meta_ok:
                     data['CivitMatrixAcceptance'] = receipt
-                    row['path'].write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+                    data = write_cm_info(row['path'], data)
                 with _index_lock:
                     installed.add_bundle(identity, str(local_hash).upper(), row['path'], row['stem'], data)
                 weight_path.unlink()
@@ -838,9 +838,7 @@ def process_one(
             cm['CivitMatrixAcceptance'] = receipt
         if preview_path is not None:
             cm["ThumbnailImageUrl"] = str(preview_path)
-        info_path.write_text(
-            json.dumps(cm, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        cm = write_cm_info(info_path, cm)
         if write_swarm:
             swarm = build_swarm_json(model, version, base_url=client.base_url)
             if swarm is not None:

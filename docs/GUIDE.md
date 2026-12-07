@@ -311,6 +311,12 @@ Details: [STABILITY-MATRIX.md](STABILITY-MATRIX.md).
 
 Theme: Win95 (default) or Modern stub (CSS variables). Bound to `127.0.0.1` only.
 
+### Language
+
+Choose **Español (México)**, **日本語**, **Русский**, or **Français** from **Language** in the top bar. The menu becomes **Idioma**, **言語**, **Язык**, or **Langue**, respectively. Select **English** to switch back. The change takes effect without a reload or resetting filters, checked models, or version picks. The preference is saved in that browser for the current UI address.
+
+This first pass covers navigation, the main download screen, and its status messages. The Directories and Logs views, built-in help, CLI, and raw diagnostics are not translated yet. Model names, usernames, tags, and API filter values are unchanged.
+
 ### Windows paths
 
 When picking folders with **Browse…**, the UI normalizes Windows drive paths to backslashes (`C:\StabilityMatrix\Data\Models\Lora`). Forward slashes still work when pasting; Save persists whatever you enter.
@@ -380,6 +386,7 @@ What it does:
 2. Hashes those weights (BLAKE3), looks up `GET /api/v1/model-versions/by-hash/{hash}`  
    (falls back to existing `VersionId` when by-hash 404s — common for some hosts)
 3. Rewrites `.cm-info.json` (always writing the computed local BLAKE3; sets `SourceUrl` when ids are known); writes `.swarm.json` only with `--write-swarm`; fetches a preview when missing
+   Metadata rewrites preserve the existing Stability Matrix 2.17 `User` block, including `Categories`, `ExcludeFromMetadataSearch`, and unknown future keys. This applies to category-only sidecars and download/heal rebuilds; it does not change the existing CivitMatrix scan or cleanup policy.
 4. With `--refresh-sidecars`, also re-fetches and rewrites complete installs that already have ModelId/VersionId
 5. **Hash mismatch** (recorded or remote BLAKE3 ≠ file): existing weights are preserved unless replacement is explicitly authorized. Authorized replacements stage and verify the exact recorded file; they never replace it with unverified bytes or an unrelated primary variant. `remoteUnavailable` / `hashMismatchKept` / `hashUnresolved` stems are left alone.
 6. Existing empty files are preserved without deletion authorization. Authorized repair keeps the sidecar until a verified re-download succeeds; supported weight formats are `.safetensors` / `.gguf` / `.sft` (never jpeg/zip fallbacks).
