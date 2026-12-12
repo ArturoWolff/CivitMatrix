@@ -105,14 +105,8 @@
           <label class="field"><span data-i18n="filter.format">Format</span>
             <select id="fFormat" title="All = no file-format filter" data-i18n-title="filter.formatTitle">
               <option value="All" data-i18n="filter.all" selected>All</option>
-              <option value="SafeTensor">Safe Tensor</option>
-              <option value="PickleTensor">Pickle Tensor</option>
-              <option value="Pt">Pt</option>
-              <option value="GGUF">GGUF</option>
-              <option value="ONNX">ONNX</option>
-              <option value="Core ML">Core ML</option>
-              <option value="Diffusers">Diffusers</option>
-              <option value="Other" data-i18n="filter.other">Other</option>
+              <option value="SafeTensor">SafeTensor (.safetensors, .sft)</option>
+              <option value="GGUF">GGUF (.gguf)</option>
             </select>
           </label>
         </div>
@@ -192,6 +186,14 @@
             <input id="fWriteSwarm" type="checkbox" /> <span data-i18n="preview.swarm">Write SwarmUI .swarm.json</span>
           </label>
         </div>
+        <div class="row">
+          <label class="field">
+            <input id="fLibraryCleanup" type="checkbox" checked /> <span data-i18n="run.cleanup">Automatic library cleanup</span>
+          </label>
+          <label class="field">
+            <input id="fKeepOldVersions" type="checkbox" /> <span data-i18n="run.archive">Keep old versions</span>
+          </label>
+        </div>
         <div class="row search-bar">
           <label class="field grow" title="Filter loaded preview rows (client-side; does not re-fetch)" data-i18n-title="preview.searchTitle"><span data-i18n="preview.search">Search</span>
             <input id="tableSearch" type="text" class="wide" placeholder="name, id, or creator…" data-i18n-placeholder="preview.searchHint" />
@@ -265,6 +267,7 @@
           <button type="button" id="btnRefreshFails">Refresh failures</button>
         </div>
         <div class="row panel">
+          <span>Heal and Categorize use Main type: <strong id="maintenanceType">LORA</strong> (All = entire models root). Heal uses Main cleanup settings.</span>
           <label class="field" title="Re-fetch Civit metadata and rewrite .cm-info.json for complete installs">
             <input id="fRefreshSidecars" type="checkbox" /> Refresh sidecars on heal
           </label>

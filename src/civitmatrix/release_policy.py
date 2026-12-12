@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import unescape
+import json
 from pathlib import Path
 import re
 from typing import Any
 
-from civitmatrix.indexer import cm_install_identity
+from civitmatrix.indexer import cm_file_variant, cm_install_identity, compatible_sources
 
 
 @dataclass(frozen=True)
@@ -17,8 +18,7 @@ class SupersessionDecision:
 
 
 # Explicit revision markers only: architecture sizes and character numbers are not versions.
-_REVISION = re.compile(r"(?<![a-z0-9])v\.?\s*(\d+(?:\.\d+)*)(?![a-z0-9])", re.I)
-_FILENAME_REVISION = re.compile(r"v\.?\s*(\d+(?:\.\d+)*)(?![a-z0-9])", re.I)
+_REVISION = re.compile(r"(?<![^\W_])v\.?\s*(\d+(?:\.\d+)*)(?![^\W_]|\.\d)", re.I)
 _VARIANT = re.compile(r"(?<![a-z0-9])(?:\d+(?:\.\d+)?b|\d+steps?|fp\d+|bf\d+|full|pruned|ema|noema|lite|balanced)(?![a-z0-9])", re.I)
 _FILENAME_SCOPE = re.compile(
     r"(?<![a-z0-9])(?:outfit\d*|experiment\d*|type[a-z]|(?:19|20)\d{2}|"
@@ -52,12 +52,11 @@ def _description(data: dict[str, Any], key: str) -> str:
     return " ".join(unescape(re.sub(r"<[^>]*>", " ", value)).split())
 
 
-def _revision(value: Any, *, filename: bool = False):
+def _revision(value: Any):
     if not isinstance(value, str):
         return None
     text = value.casefold()
-    pattern = _FILENAME_REVISION if filename else _REVISION
-    matches = list(pattern.finditer(text))
+    matches = list(_REVISION.finditer(text))
     if len(matches) != 1:
         return None
     match = matches[0]
@@ -71,14 +70,33 @@ def _revision(value: Any, *, filename: bool = False):
 def _filename_subject(name: str, known_ids: tuple[int, ...] = ()) -> str:
     """Remove run bookkeeping, never arbitrary numbers or named style branches."""
     text = Path(name).stem.casefold()
-    text = re.sub(r"(?:^|[\s_-])(?:epoch|step)[\s_-]*\d+", " ", text).strip()
+    text = re.sub(r"(?:^|[\s_-])(?:epoch|step)[\s_-]*\d+(?=$|[\s_-])", " ", text).strip()
     identifier = re.search(r"[\s_-]+(?:anima[\s_-]+)?(\d{6,})$", text)
     if identifier is not None and int(identifier[1]) in known_ids:
         text = text[:identifier.start()]
     # The labels, not these often stale filename numbers, must prove recency.
-    if len(list(_FILENAME_REVISION.finditer(text))) <= 1:
-        text = _FILENAME_REVISION.sub("", text)
-    return re.sub(r"[\W_]+", "", text)
+    if len(list(_REVISION.finditer(text))) == 1:
+        text = _REVISION.sub(" ", text)
+    return re.sub(r"[\s_()\-]+", " ", text).strip()
+
+
+def _same_subject(before: str, after: str, old, new) -> bool:
+    if not before or not after:
+        return False
+    if before == after:
+        return True
+    # A label can corroborate a suffix appended to the whole previous name.
+    # It can't turn the last damn letter of FluxDev into a version marker.
+    if after.startswith(before):
+        suffix = _revision(after[len(before):])
+        if suffix and suffix[0] == '#' and suffix == _revision(new.get('VersionName')):
+            return True
+    # Allow a joined spelling of a documented name (Chun Li / chunli),
+    # never arbitrary token fusion, especially 1_2 becoming 12.
+    spaced, joined = sorted((before, after), key=len, reverse=True)
+    return (joined.isalpha() and spaced.replace(' ', '') == joined
+            and all(isinstance(d.get('ModelName'), str)
+                    and f' {spaced} ' in f" {d['ModelName'].casefold()} " for d in (old, new)))
 
 
 _COLLECTION = re.compile(r"\b(?:collection|pack|my\s*loras?|separate\s+ids)\b|合集|コレクション", re.I)
@@ -101,6 +119,11 @@ def classify_supersession(old: dict[str, Any], new: dict[str, Any]) -> Supersess
     a, b = cm_install_identity(old), cm_install_identity(new)
     if a is None or b is None:
         return no("incomplete-identity")
+    if not compatible_sources(old, new):
+        return no("conflicting-source")
+    if any(old.get(k) is not None and json.dumps(old[k], sort_keys=True) != json.dumps(new.get(k), sort_keys=True)
+           for k in ('User', 'UserTitle', 'InferenceDefaults')):
+        return no("unique-user-settings")
     if b[1] <= a[1]:
         return no("non-increasing-version-id")
     if any(a[i] != b[i] for i in (0, 2, 3, 4, 7, 8, 9, 10)):
@@ -127,9 +150,7 @@ def classify_supersession(old: dict[str, Any], new: dict[str, Any]) -> Supersess
             return no("non-model-file")
     # format/fp/size are already compared through cm_install_identity, including
     # absent optional fp/size == explicit None. Unknown fields remain strict.
-    extras = lambda d: {k: v for k, v in d["FileMetadata"].items()
-                        if k not in {"format", "fp", "size"}}
-    if extras(old) != extras(new):
+    if cm_file_variant(old) != cm_file_variant(new):
         return no("different-file-variant-metadata")
     variants = lambda d: tuple(sorted(_VARIANT.findall(re.sub(r"[_-]", " ", d["RemoteFileName"]).casefold())))
     if variants(old) != variants(new):
@@ -139,18 +160,14 @@ def classify_supersession(old: dict[str, Any], new: dict[str, Any]) -> Supersess
     if scopes(old) != scopes(new):
         return no("different-filename-item-scope")
     if a[6].casefold() != b[6].casefold():
-        old_file = _revision(Path(a[6]).stem, filename=True)
-        new_file = _revision(Path(b[6]).stem, filename=True)
-        same_revision_branch = (old_file is not None and new_file is not None
-                                and old_file[0] == new_file[0])
-        subject = _filename_subject(a[6], (a[1], a[5]))
-        if not same_revision_branch and not (subject and subject == _filename_subject(b[6], (b[1], b[5]))):
+        if not _same_subject(_filename_subject(a[6], (a[1], a[5])),
+                             _filename_subject(b[6], (b[1], b[5])), old, new):
             return no("unproven-filename-branch")
     old_label, new_label = old.get("VersionName"), new.get("VersionName")
     source = "semantic-label"
     if not old_label and not new_label:
-        left = _revision(Path(a[6]).stem, filename=True)
-        right = _revision(Path(b[6]).stem, filename=True)
+        left = _revision(Path(a[6]).stem)
+        right = _revision(Path(b[6]).stem)
         source = "filename-lineage"
     else:
         left, right = _revision(old_label), _revision(new_label)

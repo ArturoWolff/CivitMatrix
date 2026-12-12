@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, NamedTuple
+from urllib.parse import parse_qs, urlsplit
 
 SAFE_NAME_RE = re.compile(r"[^\w.\-@()+\[\] ]+", re.UNICODE)
 WS_RE = re.compile(r"\s+")
@@ -13,6 +15,26 @@ CM_INFO_SUFFIX = ".cm-info.json"
 # Indexed / resolvable weight extensions (order = preference for lookup).
 WEIGHT_EXTENSIONS = (".safetensors", ".gguf", ".sft")
 KNOWN_WEIGHT_SUFFIXES = frozenset(WEIGHT_EXTENSIONS)
+
+
+class FileBinding(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+
+def file_binding(path: Path) -> FileBinding | None:
+    """Snapshot a private regular file. Only ENOENT means a free name."""
+    try:
+        current = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+        raise OSError(f"Refusing linked or non-regular file: {path}")
+    return FileBinding(current.st_dev, current.st_ino, current.st_size,
+                       current.st_mtime_ns, current.st_ctime_ns)
 
 
 def sanitize_stem(name: str, max_len: int = 120) -> str:
@@ -67,6 +89,27 @@ def weight_path_for_stem(out_dir: Path, stem: str) -> Path | None:
     return None
 
 
+def stem_paths(directory: Path, stem: str, *, allow_multiple: bool = False) -> list[Path]:
+    """Actual weights and possible companions, not the index's preferred weight."""
+    from civitmatrix.preview_media import PREVIEW_SUFFIXES
+
+    # Check the extension case-insensitively; a .GGUF isn't invisible just
+    # because it shouts. Filter names before statting a whole damn library.
+    key = os.path.normcase(stem)
+    with os.scandir(directory) as entries:
+        weights = [Path(e.path) for e in entries if os.path.normcase(e.name.rpartition('.')[0]) == key
+                   and is_indexed_weight_name(e.name)]
+    if not allow_multiple and len(weights) > 1:
+        raise OSError(f'Ambiguous weight stem: {stem}')
+    companions = [directory / f'{stem}{suffix}'
+                  for suffix in (CM_INFO_SUFFIX, '.swarm.json', *PREVIEW_SUFFIXES)]
+    return [*weights, *companions]
+
+
+def stem_bundle(directory: Path, stem: str) -> dict[Path, FileBinding]:
+    return {p: binding for p in stem_paths(directory, stem) if (binding := file_binding(p))}
+
+
 def _is_under(out_dir: Path, path: Path) -> bool:
     """True when path's parent chain is under out_dir (no escaping via ..)."""
     try:
@@ -95,7 +138,7 @@ def relative_pair_stem(out_dir: Path, path: Path, *, cm_info: bool = False) -> s
     return f"{rel_parent.as_posix()}/{name}"
 
 
-def iter_library_files(out_dir: Path, *, recursive: bool = False):
+def iter_library_files(out_dir: Path, *, recursive: bool = False, strict_io: bool = False):
     """Walk physical directories once, following aliases without following cycles.
 
     Keep paths relative to the requested root so sibling weight/sidecar pairing
@@ -116,6 +159,8 @@ def iter_library_files(out_dir: Path, *, recursive: bool = False):
             with os.scandir(directory) as scan:
                 entries = sorted(scan, key=lambda e: e.name.lower())
         except OSError:
+            if strict_io:
+                raise
             continue
         children = []
         for entry in entries:
@@ -126,6 +171,8 @@ def iter_library_files(out_dir: Path, *, recursive: bool = False):
                 elif entry.is_file(follow_symlinks=True):
                     yield Path(entry.path)
             except OSError:
+                if strict_io:
+                    raise
                 continue
         pending.extend(reversed(children))
 
@@ -153,16 +200,77 @@ def iter_weight_paths(out_dir: Path, *, recursive: bool = False) -> list[Path]:
     return sorted(by_key.values(), key=lambda p: str(p).lower())
 
 
-def iter_cm_info_paths(out_dir: Path, *, recursive: bool = False) -> list[Path]:
+def iter_cm_info_paths(out_dir: Path, *, recursive: bool = False, strict_io: bool = False) -> list[Path]:
     """List ``*.cm-info.json`` under ``out_dir`` (flat glob or recursive rglob)."""
-    if not out_dir.is_dir():
+    if not strict_io and not out_dir.is_dir():
         return []
-    paths = iter_library_files(out_dir, recursive=recursive)
-    return sorted(
-        p
-        for p in paths
-        if p.is_file() and p.name.endswith(CM_INFO_SUFFIX) and _is_under(out_dir, p)
+    # DirEntry already established file type. Path.is_file() can silently
+    # turn an I/O error into a missing sidecar on the destructive pass.
+    paths = iter_library_files(out_dir, recursive=recursive, strict_io=strict_io)
+    return sorted(p for p in paths if p.name.endswith(CM_INFO_SUFFIX)
+                  and (strict_io or p.is_file()) and _is_under(out_dir, p))
+
+
+def positive_id(value: Any) -> int | None:
+    # int(True) == 1. That's a hell of a way to hand model #1 somebody
+    # else's installation credit (or worse, authorize duplicate cleanup).
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]*", value):
+        try:
+            return int(value)
+        except ValueError:  # interpreter digit limit
+            pass
+    return None
+
+
+def valid_cm_fields(data: Any) -> bool:
+    """Missing fields can be healed. Malformed evidence must not be acted on."""
+    if not isinstance(data, dict):
+        return False
+    for key in ("ModelId", "VersionId", "RemoteFileId"):
+        if data.get(key) is not None and positive_id(data[key]) is None:
+            return False
+    for key in ("Hashes", "CivitMatrix", "FileMetadata"):
+        if data.get(key) is not None and not isinstance(data[key], dict):
+            return False
+    for key in ("BaseModel", "ModelType", "AuthorUsername", "SourceUrl"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            return False
+    for key in ("RemoteFileType", "FileType", "RemoteFileName"):
+        value = data.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            return False
+    meta = data.get("FileMetadata") or {}
+    if any(meta.get(k) is not None and not isinstance(meta[k], str) for k in ("format", "fp", "size")):
+        return False
+    tags = data.get("Tags")
+    if tags is not None and (not isinstance(tags, list) or any(
+        not isinstance(tag, (str, dict)) for tag in tags
+    )):
+        return False
+    digest = (data.get("Hashes") or {}).get("BLAKE3")
+    return digest is None or (
+        isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest) is not None
     )
+
+
+def read_cm_object(path: Path, *, strict_io: bool = False) -> dict[str, Any] | None:
+    """Decode a sidecar (including SM's optional BOM), without granting install authority."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError:
+        if strict_io:
+            raise
+        return None
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def load_cm_info(path: Path, *, strict_io: bool = False) -> dict[str, Any] | None:
+    data = read_cm_object(path, strict_io=strict_io)
+    return data if valid_cm_fields(data) else None
 
 
 def load_local_index(
@@ -209,11 +317,8 @@ def load_local_index(
                 continue
         except OSError:
             continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
+        data = load_cm_info(p)
+        if data is None:
             continue
         # A nonempty payload still needs these sidecar fields to count as installed.
         # Installed badges are not participation trophies for lonely JSON files.
@@ -221,10 +326,7 @@ def load_local_index(
         vid = data.get("VersionId")
         if not h or vid is None:
             continue
-        try:
-            version_ids.add(int(vid))
-        except (TypeError, ValueError):
-            continue
+        version_ids.add(int(vid))
         blake3s.add(str(h).upper())
     return blake3s, version_ids, stems
 
@@ -235,9 +337,15 @@ def cm_install_identity(data: dict[str, Any]) -> tuple[Any, ...] | None:
     This deliberately does not infer an author or a file variant from a hash.
     Deletion callers additionally verify the actual payload before cleanup.
     """
+    identity = cm_credit_identity(data)
+    return identity if identity and isinstance(identity[7], str) else None
+
+
+def cm_credit_identity(data: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Display credit only. Two missing formats also require identical full hashes."""
     try:
-        mid, vid, fid = (int(data[k]) for k in ("ModelId", "VersionId", "RemoteFileId"))
-        if min(mid, vid, fid) <= 0:
+        mid, vid, fid = (positive_id(data[k]) for k in ("ModelId", "VersionId", "RemoteFileId"))
+        if None in (mid, vid, fid):
             return None
         author, base, kind, name = (data.get(k) for k in
             ("AuthorUsername", "BaseModel", "ModelType", "RemoteFileName"))
@@ -249,16 +357,62 @@ def cm_install_identity(data: dict[str, Any]) -> tuple[Any, ...] | None:
                 return None
         metadata = data.get("FileMetadata")
         if (not isinstance(metadata, dict)
-                or not isinstance(metadata.get("format"), str)
-                or not metadata["format"].strip()
                 or any(metadata.get(k) is not None and not isinstance(metadata[k], str)
                        for k in ("fp", "size"))):
             return None
+        fmt = metadata.get('format')
+        if fmt is None:
+            hashes = data.get('Hashes')
+            digest = hashes.get('BLAKE3') if isinstance(hashes, dict) else None
+            if not isinstance(digest, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', digest):
+                return None
+            fmt = (None, digest.upper())  # Not a string, never an install key.
+        elif isinstance(fmt, str) and fmt.strip():
+            fmt = fmt.casefold()
+        else:
+            return None
         return (mid, vid, author.strip().casefold(), base.strip(), kind.strip(),
-                fid, name, str(metadata["format"]).casefold(),
+                fid, name, fmt,
                 metadata.get("fp"), metadata.get("size"), Path(name).suffix.lower())
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def cm_file_variant(data: dict[str, Any]) -> str:
+    """Evidence outside the stable 11-field install/receipt identity."""
+    # The endpoint adds isRequired=False; fp/size already occupy identity slots.
+    # Keep unknown fields (even null), and don't let Python call True and 1 twins.
+    extra = {k: v for k, v in data['FileMetadata'].items()
+             if k not in ('format', 'fp', 'size') and not (k == 'isRequired' and v is False)}
+    roles = {k: data[k] for k in ('RemoteFileType', 'FileType') if data.get(k) not in (None, 'Model')}
+    return json.dumps([roles, extra], sort_keys=True) if roles or extra else ''
+
+
+def compatible_sources(*records: dict[str, Any]) -> bool:
+    """Legacy sidecars may omit provenance, but explicit sources must agree."""
+    origins = set()
+    for data in records:
+        source = data.get('Source', 0)
+        if type(source) is not int or source != 0:
+            return False
+        url = data.get('SourceUrl')
+        if url is None:
+            continue
+        if not isinstance(url, str) or not url or any(c.isspace() for c in url):
+            return False
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+                return False
+            origins.add((parts.scheme, parts.hostname, parts.port))
+            model = re.search(r'/models/([^/]+)', parts.path)
+            versions = parse_qs(parts.query, keep_blank_values=True).get('modelVersionId', [])
+            if ((model and model[1] != str(data.get('ModelId')))
+                    or any(v != str(data.get('VersionId')) for v in versions)):
+                return False
+        except ValueError:
+            return False
+    return len(origins) <= 1
 
 
 def cm_source_record(data: dict[str, Any]) -> tuple[Any, ...] | None:
@@ -273,12 +427,10 @@ def cm_source_record(data: dict[str, Any]) -> tuple[Any, ...] | None:
             return None
     ids = []
     for field in ('ModelId', 'VersionId', 'RemoteFileId'):
-        value = data.get(field)
-        if not (type(value) is int or isinstance(value, str) and re.fullmatch(r'[1-9][0-9]*', value)):
+        value = positive_id(data.get(field))
+        if value is None:
             return None
-        if int(value) <= 0:
-            return None
-        ids.append(int(value))
+        ids.append(value)
     fields = [data.get(k) for k in ('RemoteFileName', 'BaseModel', 'ModelType')]
     meta = data.get('FileMetadata')
     # Unknown variant knobs are not decoration; same bytes are no damn proof
@@ -335,8 +487,8 @@ def load_local_install_identities(out_dir: Path) -> LocalInstallIdentities:
         try:
             if weight is None or weight.stat().st_size <= 0:
                 continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
+            data = load_cm_info(path)
+            if data is None:
                 continue
             identities.add_source_bundle(path, stem, data)
             identity = cm_install_identity(data)
@@ -378,22 +530,16 @@ def load_local_model_max_versions(
                 continue
         except OSError:
             continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(data, dict):
+        data = load_cm_info(p)
+        if data is None:
             continue
         h = (data.get("Hashes") or {}).get("BLAKE3")
         mid = data.get("ModelId")
         vid = data.get("VersionId")
         if not h or mid is None or vid is None:
             continue
-        try:
-            model_id = int(mid)
-            version_id = int(vid)
-        except (TypeError, ValueError):
-            continue
+        model_id = int(mid)
+        version_id = int(vid)
         base = data.get("BaseModel")
         if by_base and (not isinstance(base, str) or not base.strip()):
             continue
@@ -441,8 +587,40 @@ def unique_stem(preferred: str, version_id: int, existing: set[str]) -> str:
     return f"{candidate}-{n}"
 
 
-def pick_primary_file(version: dict[str, Any]) -> dict[str, Any] | None:
-    files = version.get("files") or []
+def version_references_match(version: dict[str, Any], model_id: int | None,
+                             files: Iterable[dict[str, Any]]) -> bool:
+    """Check supplied IDs, independent of file role, format and download eligibility."""
+    nested = version.get('model') or {}
+    if not isinstance(nested, dict):
+        return False
+    mid = model_id or positive_id(version.get('modelId')) or positive_id(nested.get('id'))
+    vid = positive_id(version.get('id'))
+
+    def matches(row, key, parent):
+        return key not in row or (parent is not None and positive_id(row[key]) == parent)
+
+    # Omitted ID? Legacy file. True pretending to be #1? Nice try, Python.
+    return (matches(version, 'modelId', mid) and matches(nested, 'id', mid)
+            and all(matches(f, 'modelId', mid) and matches(f, 'modelVersionId', vid)
+                    and ('id' not in f or positive_id(f['id']) is not None) for f in files))
+
+
+def file_matches_version(file: dict[str, Any], version: dict[str, Any], *,
+                         model_id: int | None = None, file_format: str | None = None) -> bool:
+    """One file gate for selection, by-hash verification and repair."""
+    from civitmatrix.model_filters import file_matches_format
+
+    return (version_references_match(version, model_id, (file,))
+            and valid_cm_fields({'RemoteFileType': file.get('type'), 'FileMetadata': file.get('metadata')})
+            and file_matches_format(file, file_format))
+
+
+def pick_primary_file(version: dict[str, Any], file_format: str | None = None,
+                      *, model_id: int | None = None) -> dict[str, Any] | None:
+    # Preference breaks ties *inside* the request. My SafeTensor habit
+    # doesn't get to second-guess a perfectly good damn GGUF.
+    files = [f for f in version.get('files') or []
+             if isinstance(f, dict) and file_matches_version(f, version, model_id=model_id, file_format=file_format)]
     safetensors = [
         f
         for f in files
@@ -458,22 +636,55 @@ def pick_primary_file(version: dict[str, Any]) -> dict[str, Any] | None:
     return pool[0]
 
 
+def version_inventory(model: dict[str, Any]) -> list[dict[str, Any]] | None:
+    # An empty list can confirm a missing upload. A busted reply can't
+    # tell us a damn thing, especially not that it's safe to stop retrying.
+    versions = model.get('modelVersions')
+    if not isinstance(versions, list):
+        return None
+    seen: set[int] = set()
+    for version in versions:
+        # Check before filtering: hiding one of two rows for ID 2 doesn't
+        # magically make the other one authoritative. Nice try, past me.
+        vid = positive_id(version.get('id')) if isinstance(version, dict) else None
+        if vid is None or vid in seen:
+            return None
+        seen.add(vid)
+        files = version.get('files', [])
+        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+            return None
+    return versions
+
+
+def matching_versions(
+    model: dict[str, Any],
+    base_model: str | None,
+    file_format: str | None,
+) -> list[dict[str, Any]]:
+    from civitmatrix.model_filters import is_all_filter
+
+    want = (base_model or "").strip()
+    mid = positive_id(model.get('id'))
+    if mid is None:
+        return []
+    # Populate calls the first row "latest". Sort a fresh list, not the
+    # cached API response somebody else may still need for a different base.
+    candidates = [v for v in version_inventory(model) or []
+                  if ('modelId' not in v or positive_id(v['modelId']) == mid)
+                  and (is_all_filter(want) or v.get('baseModel') == want)]
+    candidates.sort(key=lambda v: int(v['id']), reverse=True)
+    eligible = [v for v in candidates if pick_primary_file(v, file_format, model_id=mid)]
+    # With no format request, keep a version for the no_files diagnostic
+    # only if *none* is usable. Never let it displace a real latest pick.
+    return candidates if not eligible and is_all_filter(file_format) else eligible
+
+
 def pick_matching_version(
     model: dict[str, Any],
     base_model: str,
     *,
     match_base_version: bool = True,
+    file_format: str | None = None,
 ) -> dict[str, Any] | None:
-    versions = model.get("modelVersions") or []
-    if not versions:
-        return None
-    want = (base_model or "").strip()
-    if match_base_version and want and want.lower() not in {"all", "*", "any"}:
-        matched = [v for v in versions if (v.get("baseModel") or "") == want]
-        if not matched:
-            return None
-        matched.sort(key=lambda v: int(v.get("id") or 0), reverse=True)
-        return matched[0]
-    versions = list(versions)
-    versions.sort(key=lambda v: int(v.get("id") or 0), reverse=True)
-    return versions[0]
+    versions = matching_versions(model, base_model if match_base_version else None, file_format)
+    return versions[0] if versions else None

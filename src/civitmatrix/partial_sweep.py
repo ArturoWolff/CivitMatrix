@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from civitmatrix.indexer import WEIGHT_EXTENSIONS
+
 
 def iter_stale_partials(
     out_dir: Path,
@@ -20,11 +22,7 @@ def iter_stale_partials(
     """
     if not out_dir.is_dir():
         return []
-    _weight_partial_suffixes = (
-        ".safetensors.partial",
-        ".gguf.partial",
-        ".sft.partial",
-    )
+    weight_partials = tuple(ext + ".partial" for ext in WEIGHT_EXTENSIONS)
     found: list[Path] = []
     for p in out_dir.rglob("*"):
         if not p.is_file():
@@ -34,12 +32,11 @@ def iter_stale_partials(
         except ValueError:
             continue
         name = p.name
-        if keep_weight_partials and name.endswith(_weight_partial_suffixes):
+        if keep_weight_partials and name.lower().endswith(weight_partials):
             continue
-        if ".preview.download" in name:
-            found.append(p)
-            continue
-        if name.endswith(".partial"):
+        # A stem can contain .preview.download. Substring matching would
+        # helpfully purge the whole damn install along with its temp.
+        if name.endswith((".preview.download", ".partial")):
             found.append(p)
     return sorted(found)
 

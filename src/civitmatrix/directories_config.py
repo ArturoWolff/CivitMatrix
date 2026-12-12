@@ -52,6 +52,11 @@ def default_models_root(models_root: Path | None = None) -> Path:
 def default_directories(models_root: Path | None = None) -> dict[str, Any]:
     root = default_models_root(models_root)
     paths = {k: str(root / v) for k, v in DEFAULT_TYPE_DIRS.items()}
+    # Seed only LoRA. Deriving the whole tree from its parent would move
+    # checkpoints too, and my custom folder layout is already a shitshow.
+    lora = os.environ.get("LORA_DIR", "").strip()
+    if lora:
+        paths["LORA"] = lora
     # Alias common UI labels
     paths["Embedding"] = paths["TextualInversion"]
     return {
@@ -63,16 +68,18 @@ def default_directories(models_root: Path | None = None) -> dict[str, Any]:
     }
 
 
-def load_directories(path: Path, *, models_root: Path | None = None) -> dict[str, Any]:
-    base = default_directories(models_root)
-    if not path.exists():
-        return base
+def _saved_directories(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return base
-    if not isinstance(data, dict):
-        return base
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_directories(path: Path, *, models_root: Path | None = None) -> dict[str, Any]:
+    data = _saved_directories(path)
+    root = data.get("modelsRoot")
+    base = default_directories(Path(root) if isinstance(root, str) and root else models_root)
     paths = dict(base["paths"])
     incoming = data.get("paths") or {}
     if isinstance(incoming, dict):
@@ -108,10 +115,17 @@ def load_directories(path: Path, *, models_root: Path | None = None) -> dict[str
 
 def save_directories(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    existing = load_directories(path) if path.exists() else default_directories()
+    # Merge stored overrides only. Freezing yesterday's defaults would
+    # point Heal at the old damn library after a root change.
+    existing = _saved_directories(path)
+    paths = existing.get("paths")
+    if not isinstance(paths, dict):
+        paths = {}
+    if isinstance(data.get("paths"), dict):
+        paths.update(data["paths"])
     clean = {
-        "modelsRoot": data.get("modelsRoot") or existing.get("modelsRoot"),
-        "paths": data.get("paths") or {},
+        "modelsRoot": data.get("modelsRoot") or existing.get("modelsRoot") or str(default_models_root()),
+        "paths": paths,
         "baseUrl": data.get("baseUrl"),
         "diskFloorGib": data.get("diskFloorGib", 2),
     }

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from civitmatrix.indexer import positive_id
+
 if TYPE_CHECKING:
     from civitmatrix.job_state import JobState
 
@@ -16,6 +18,36 @@ _log_lock = threading.Lock()
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def latest_failures(path: Path) -> list[dict[str, Any]]:
+    """Last valid row per upload, including old model-only failures."""
+    if not path.exists():
+        return []
+    latest: dict[tuple[int, int | None], dict[str, Any]] = {}
+    with path.open('rb') as stream:
+        for line in stream:
+            try:
+                row = json.loads(line.decode('utf-8'))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict) or not isinstance(row.get('retryable', True), bool):
+                continue
+            if not isinstance(row.get('reason', ''), str):
+                continue
+            mid = positive_id(row.get('modelId'))
+            vid = positive_id(row.get('versionId'))
+            # The old writer emitted null for model-only failures. Garbage
+            # isn't null: don't upgrade a busted ID to the latest damn release.
+            if mid is None or (row.get('versionId') is not None and vid is None):
+                continue
+            latest[mid, vid] = row
+    return list(latest.values())
+
+
+def retryable_failures(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    skip = {'forbidden_or_early_access', 'not_found', 'no_matching_base_version', 'no_files'}
+    return [row for row in rows if row.get('retryable', True) and row.get('reason') not in skip]
 
 
 class RunLogger:
@@ -112,33 +144,11 @@ class RunLogger:
             )
         return eid
 
+    def load_failed_selection(self) -> dict[int, list]:
+        picks: dict[int, list] = {}
+        for row in retryable_failures(latest_failures(self.failed_path)):
+            picks.setdefault(int(row['modelId']), []).append(positive_id(row.get('versionId')) or 'latest')
+        return picks
+
     def load_failed_model_ids(self) -> list[int]:
-        if not self.failed_path.exists():
-            return []
-        skip_reasons = {
-            "forbidden_or_early_access",
-            "not_found",
-            "no_matching_base_version",
-            "no_files",
-        }
-        latest: dict[int, dict[str, Any]] = {}
-        for line in self.failed_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            mid = row.get("modelId")
-            if mid is None:
-                continue
-            latest[int(mid)] = row
-        ids: list[int] = []
-        for mid, row in latest.items():
-            if not row.get("retryable", True):
-                continue
-            if row.get("reason") in skip_reasons:
-                continue
-            ids.append(mid)
-        return ids
+        return list(self.load_failed_selection())

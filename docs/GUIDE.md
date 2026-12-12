@@ -125,7 +125,8 @@ Batch runs **stream** models as API pages arrive (phase `running`, `streamMode: 
 
 | Code | Meaning |
 |------|---------|
-| 0 | success |
+| 0 | run completed; check counts and `failed.jsonl` for individual catalog failures |
+| 1 | error, including failed explicit downloads or retries |
 | 2 | missing API key |
 | 3 | another run holds the output-folder lock |
 | 4 | cooperative cancel |
@@ -133,6 +134,12 @@ Batch runs **stream** models as API pages arrive (phase `running`, `streamMode: 
 | 130 | forced exit (second Ctrl+C) |
 
 Note: runner exit **5** (disk) is unrelated to `--status` exit **5** (paused).
+
+The first Ctrl+C requests a cooperative stop. In-flight network and filesystem calls can take time to return. A disk stop takes precedence over cancellation. A second Ctrl+C exits immediately, so partial files and a stale `job.json` can remain. Neither a status file nor a leftover lock filename proves a writer is running.
+
+### API rate limits
+
+For HTTP 429 on JSON requests, CivitMatrix accepts `Retry-After` as seconds or an HTTP date. Absolute dates depend on the host clock. Elapsed dates require no wait; malformed headers use exponential backoff. A delay above one hour stops that request with the original 429 instead of retrying early. The limit applies per wait, not to the whole job.
 
 ### Disk floor
 
@@ -161,6 +168,10 @@ Weight downloads print a throttled `\r` progress line on stderr and emit `downlo
 
 Each failure writes the same `eventId` on the `fail` (or `verify_fail`) event and the `failed.jsonl` row so the UI can join them. Old rows without `eventId` remain valid.
 
+`--retry-failed` considers the last valid failure for each model and version separately. A `not_found` for version 9 does not cancel a retryable timeout for version 2. Older model-only failures use Latest; malformed version IDs are ignored, not converted to Latest.
+
+If the requested version exists but the base or format excludes it, the attempt fails and the version remains retryable. The same applies when the file’s declared model or version contradicts its parent. Correct the filters or retry after the publisher fixes the metadata. A confirmed missing version is different: CivitMatrix does not substitute Latest or keep retrying it.
+
 ### Fish shell note
 
 `source .venv/bin/activate` is bash-only. Prefer:
@@ -177,7 +188,9 @@ Previews are saved as `{stem}.preview.<ext>` where `<ext>` is sniffed from **fil
 
 ## Crash leftovers & Range resume
 
-Downloads write to `*{ext}.partial` (e.g. `.safetensors.partial` / `.gguf.partial`) then rename into place. The destination extension matches the remote primary file (`.safetensors`, `.gguf`, `.sft`, or another short suffix). If the process dies mid-file, the next run **keeps** that partial and sends `Range: bytes={offset}-` to continue (event `download_resume`). If the server ignores Range (HTTP 200) or returns 416, the client restarts a full download.
+Batch downloads stage weights in `.safetensors.partial`, `.gguf.partial` or `.sft.partial`. With verification enabled and a full 64-hex-digit BLAKE3 from the API, the next run can request `Range: bytes={offset}-` (`download_resume`). Otherwise it starts fresh. The client checks the returned range and lengths. If the server ignores Range (HTTP 200), it uses the full response. HTTP 416 triggers a fresh request if retries remain.
+
+**The output filesystem must support hard links.** Batch installs link staged files into place without overwriting an existing destination and publish `.cm-info.json` last. If metadata fails, a verified weight can remain for repair. An unverified install is provisional: on failure CivitMatrix rolls back only files it can still identify as its own. Avoid editing a bundle during a run; another program can still change a file between the last check and a filesystem operation.
 
 ```bash
 ./run.sh --cli                      # resume weight partials by default
@@ -185,7 +198,7 @@ Downloads write to `*{ext}.partial` (e.g. `.safetensors.partial` / `.gguf.partia
 ./run.sh --cli --keep-partials      # also keep preview download temps on start
 ```
 
-With `--allow-deletions`, a **real** run (not `--dry-run`) can purge preview `*.preview.download*` temps and non-weight `*.partial` junk (including leftover `*.heal-new.partial`) recursively (`partial_purged`); weight `*.safetensors.partial` / `.gguf.partial` / `.sft.partial` are left alone for resume. Without that separate authorization, startup preserves temps. Normal duplicate/revision cleanup also preserves partial and staging files. `--dry-run` does not delete temps.
+With `--allow-deletions`, a real run can recursively purge files ending in `.preview.download` and non-weight `.partial` files (including `.heal-new.partial`). The startup sweep preserves weight partials regardless of extension case. A name like `my.preview.download.safetensors` is not a preview temp. Without that separate authorization, startup preserves temps. Normal duplicate/revision cleanup also preserves partial and staging files. `--dry-run` does not delete temps.
 
 ## Listing cache (opt-in)
 
@@ -213,14 +226,14 @@ Events: `listing_cache_hit`, `listing_cache_miss`, `listing_cache_write` in `log
 
 ## Post-download BLAKE3 verify
 
-After each weight download (including Range resume), CivitMatrix hashes the file and compares to CivitAI’s `BLAKE3` **before** writing `.cm-info.json`.
+By default, when CivitAI supplies a BLAKE3, CivitMatrix hashes the staged weight (including any resumed bytes) and compares it with the advertised digest **before** writing `.cm-info.json`.
 
 | Result | What happens |
 |--------|----------------|
 | Match | `verify_ok` → write sidecars as usual |
 | Unresolved mismatch after retry | delete the newly fetched weight; `verify_fail` (retryable); no new sidecar |
-| No remote hash | `verify_skipped` (`no_remote_hash`); file kept |
-| `--skip-verify` | `verify_skipped` (`flag`); file kept |
+| No remote hash | `verify_skipped` (`no_remote_hash`); a successful install keeps the unverified weight |
+| `--skip-verify` | `verify_skipped` (`flag`); a successful install keeps the weight without recording an unverified BLAKE3 as proof |
 | Stale API BLAKE3 but `by-hash(local)` establishes the complete selected file identity | `verify_ok_stale_meta`; file kept with a bound acceptance receipt |
 
 ```bash
@@ -267,12 +280,13 @@ Shared triggers do not override different filename/item branches. Bare numeric
 suffixes are not assumed to be bookkeeping unless they match the recorded remote
 file or version ID; explicit version/epoch/step markers can establish lineage.
 Failed, pending or unverified downloads never authorize cleanup.
+Even a malformed sidecar can block cleanup of a matching publication if its model, version and file IDs are readable. Check conflicting copies before repairing their metadata.
 
 `--keep-old-versions` explicitly archives older releases while still allowing
 verified clone removal. `--no-library-cleanup` disables both automatic cleanup
 operations. `--prune-old-versions` remains a compatibility alias for the default
-non-archival policy. The UI uses these same defaults and retains explicit choices
-in immutable job manifests, including retries.
+non-archival policy. In the UI, **Automatic library cleanup** and **Keep old versions**
+on Main also apply to Heal. Skipping verification disables automatic cleanup.
 
 Orphan/temp deletion and replacement of an existing damaged weight remain
 separate operations requiring `--allow-deletions`. `--dry-run` never deletes.
@@ -301,7 +315,7 @@ Details: [STABILITY-MATRIX.md](STABILITY-MATRIX.md).
 
 ## Local Win95 UI (default)
 
-`./run.sh` opens a localhost UI (`127.0.0.1:7860`) with three views:
+`./run.sh` opens a localhost UI (`127.0.0.1:7860`) with three views. Use `--ui --no-open` to start the server without launching a browser. Do not combine UI flags with `--cli` or batch options.
 
 | View | Purpose |
 |------|---------|
@@ -310,6 +324,12 @@ Details: [STABILITY-MATRIX.md](STABILITY-MATRIX.md).
 | **Logs** | Job counts; failure browser (retryable/all, search, export txt/jsonl); event console; Help; **Retry failed + resume**; Heal; Categorize dry-run / apply (`POST /api/categorize`) |
 
 Theme: Win95 (default) or Modern stub (CSS variables). Bound to `127.0.0.1` only.
+
+**Check the target in Logs before using Heal or Categorize.** Both use the model type selected on Main. **All** targets the entire models root, not just checked rows. `LORA_DIR` supplies the initial LoRA folder when no saved override exists. Changing the root does not overwrite explicitly saved per-type folders.
+
+**Retry failed + resume** takes model and version IDs from the shared failure log, not the preview. It uses one batch’s settings, not a separate destination for each historical failure. Check the last batch before retrying across libraries. Retry preserves dry-run, update-only and cleanup restrictions, enables verification and keeps the stricter of the saved and current disk floors. The current Swarm checkbox applies even when `WRITE_SWARM=1`.
+
+If the last job is Heal or the saved job lacks a destination, UI Retry refuses to guess. With no `job.json`, it can use the last successful UI batch’s unchanged settings while that child record is still available. An intervening maintenance command rules out that fallback. With neither a job file nor a child record, legacy defaults apply with automatic cleanup off. UI-generated retry manifests require `--retry-failed`; they cannot launch a full catalog run.
 
 ### Language
 
@@ -350,7 +370,7 @@ Priority when several match: **character → clothes → style → concept**. Ea
 ./run.sh --cli --categorize --out ./downloads/Lora
 ```
 
-GUI (Logs): **Categorize dry-run** / **Categorize apply** → `POST /api/categorize` with `{apply: false|true}`.
+In Logs, use **Categorize dry-run** to review the plan before **Categorize apply** moves files. The UI sends the selected type and `apply` flag to `POST /api/categorize`. A PID means the command started. The UI reports its exit separately from the previous batch’s `job.json`; this result does not persist across UI restarts.
 
 If index counts don’t match (`blake3` / `versions` / `stems`), some files are missing metadata or have orphan sidecars. Heal consolidates the folder:
 
@@ -386,11 +406,11 @@ What it does:
 2. Hashes those weights (BLAKE3), looks up `GET /api/v1/model-versions/by-hash/{hash}`  
    (falls back to existing `VersionId` when by-hash 404s — common for some hosts)
 3. Rewrites `.cm-info.json` (always writing the computed local BLAKE3; sets `SourceUrl` when ids are known); writes `.swarm.json` only with `--write-swarm`; fetches a preview when missing
-   Metadata rewrites preserve the existing Stability Matrix 2.17 `User` block, including `Categories`, `ExcludeFromMetadataSearch`, and unknown future keys. This applies to category-only sidecars and download/heal rebuilds; it does not change the existing CivitMatrix scan or cleanup policy.
+   Rewrites preserve the latest readable Stability Matrix 2.17 `User` block, including `Categories`, `ExcludeFromMetadataSearch` and unknown keys, plus `UserTitle` and `InferenceDefaults`. This includes category-only sidecars. Conflicting user settings on copies of the same publication prevent automatic consolidation.
 4. With `--refresh-sidecars`, also re-fetches and rewrites complete installs that already have ModelId/VersionId
 5. **Hash mismatch** (recorded or remote BLAKE3 ≠ file): existing weights are preserved unless replacement is explicitly authorized. Authorized replacements stage and verify the exact recorded file; they never replace it with unverified bytes or an unrelated primary variant. `remoteUnavailable` / `hashMismatchKept` / `hashUnresolved` stems are left alone.
 6. Existing empty files are preserved without deletion authorization. Authorized repair keeps the sidecar until a verified re-download succeeds; supported weight formats are `.safetensors` / `.gguf` / `.sft` (never jpeg/zip fallbacks).
-7. Orphan sidecars: re-download the exact recorded file when verifiable, otherwise report. Deleting an orphan requires both `--purge-orphans` and `--allow-deletions`.
+7. Orphan sidecars: Heal targets the recorded file. If its downloaded bytes disagree with the API digest, Heal marks the old sidecar `staleRemoteMeta` before making the weight visible. A failed repair can leave this flag in place to prevent automatic cleanup from treating the old metadata as proof. Deleting an orphan requires both `--purge-orphans` and `--allow-deletions`.
 8. Verified clones, including renamed copies, are removed by default only when actual bytes and complete publisher/file identity match. Proven superseded same-item revisions are separate from duplicate cleanup. Use `--keep-old-versions` to archive revisions or `--no-library-cleanup` to disable both; unknown identity and distinct collection items stay.
 9. A by-hash API response must contain a file with the exact local BLAKE3. If it only returns an associated version (for example a checkpoint associated with a VAE), heal keeps the weight and reports it unresolved; it never substitutes that version's primary file.
 10. Local/private weights whose by-hash lookup **404s** get `CivitMatrix.hashUnresolved` so later heals do not re-query forever. Transport errors (429/timeouts) are not persisted; the next heal retries. `--refresh-sidecars` also retries `hashUnresolved`

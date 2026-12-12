@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
@@ -10,15 +9,8 @@ from civitmatrix.indexer import (
     iter_cm_info_paths,
     iter_weight_paths,
     relative_pair_stem,
+    load_cm_info,
 )
-
-
-def load_cm_info(path: Path) -> dict[str, Any] | None:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def index_diagnostics(out_dir: Path, *, recursive: bool = True) -> dict[str, Any]:
@@ -44,13 +36,14 @@ def index_diagnostics(out_dir: Path, *, recursive: bool = True) -> dict[str, Any
     weight_no_info: list[str] = []
     info_no_weight: list[str] = []
     empty_weights: list[str] = []
+    unreadable_weights: list[str] = []
 
     for stem, wp in sorted(weights.items()):
         try:
             if wp.stat().st_size <= 0:
                 empty_weights.append(stem)
         except OSError:
-            empty_weights.append(stem)
+            unreadable_weights.append(stem)
         if stem not in infos:
             weight_no_info.append(stem)
 
@@ -91,6 +84,7 @@ def index_diagnostics(out_dir: Path, *, recursive: bool = True) -> dict[str, Any
         "weightNoInfo": weight_no_info,
         "infoNoWeight": info_no_weight,
         "emptyWeights": empty_weights,
+        "unreadableWeights": unreadable_weights,
     }
 
 
@@ -102,6 +96,7 @@ def format_index_log_line(diag: dict[str, Any]) -> str:
         ("weightNoInfo", "weightNoInfo"),
         ("infoNoWeight", "orphanInfo"),
         ("emptyWeights", "emptyWeights"),
+        ("unreadableWeights", "unreadableWeights"),
     ):
         n = len(diag.get(key) or [])
         if n:

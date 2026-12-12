@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -31,14 +32,19 @@ from civitmatrix.directories_config import (
     save_directories,
 )
 from civitmatrix.filter_presets import (
+    PRESET_KEYS,
     FilterPresetError,
     list_filter_presets,
     load_filter_preset,
     save_filter_preset,
 )
-from civitmatrix.model_filters import parse_csv_list, summarize_model_for_ui
+from civitmatrix.logging_io import (
+    latest_failures as _stream_latest_failures,
+    retryable_failures as _retryable_from_rows,
+)
+from civitmatrix.model_filters import is_all_filter, parse_csv_list, parse_selection, summarize_model_for_ui
 from civitmatrix.pause_control import request_pause_cli, request_resume_cli
-from civitmatrix.status_control import build_status_snapshot
+from civitmatrix.status_control import _read_json, build_status_snapshot
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
 SESSION_HEADER = "X-CivitMatrix-Token"
@@ -167,43 +173,6 @@ def _read_body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _stream_latest_failures(failed_path: Path) -> list[dict[str, Any]]:
-    if not failed_path.exists():
-        return []
-    latest: dict[int, dict[str, Any]] = {}
-    with failed_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            mid = row.get("modelId")
-            if mid is None:
-                continue
-            latest[int(mid)] = row
-    return list(latest.values())
-
-
-def _retryable_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    skip = {
-        "forbidden_or_early_access",
-        "not_found",
-        "no_matching_base_version",
-        "no_files",
-    }
-    out = []
-    for row in rows:
-        if not row.get("retryable", True):
-            continue
-        if row.get("reason") in skip:
-            continue
-        out.append(row)
-    return out
-
-
 def _retryable_failure_count(failed_path: Path) -> int:
     """Cached count for status polls — invalidate on mtime/size change."""
     global _fail_count_cache
@@ -313,8 +282,6 @@ def _populate(body: dict[str, Any], dirs_path: Path) -> dict[str, Any]:
     base_only = bool(body.get("baseOnly"))
     max_nsfw_level = _parse_optional_int(body.get("maxNsfwLevel"))
 
-    from civitmatrix.model_filters import is_all_filter
-
     client = CivitClient(base_url, api_key)
     items: list[dict[str, Any]] = []
     scanned = 0
@@ -322,6 +289,7 @@ def _populate(body: dict[str, Any], dirs_path: Path) -> dict[str, Any]:
     for model in iter_filtered_models(
         client,
         base_model=base_model,
+        match_base_version=summarize_base is not None,
         model_type=model_type,
         nsfw=nsfw,
         sort=sort,
@@ -340,7 +308,9 @@ def _populate(body: dict[str, Any], dirs_path: Path) -> dict[str, Any]:
         max_nsfw_level=max_nsfw_level,
     ):
         scanned += 1
-        items.append(summarize_model_for_ui(model, base_model=summarize_base))
+        row = summarize_model_for_ui(model, base_model=summarize_base, file_format=file_format)
+        if row['versions']:
+            items.append(row)
         if len(items) >= max_results:
             break
         if scanned >= max_results * 20:
@@ -374,19 +344,105 @@ def _cli_has_option(flag: str) -> bool:
     return False
 
 
+def _swarm_args(options: dict[str, Any]) -> list[str]:
+    # Omitted inherits WRITE_SWARM; unchecked explicitly beats it.
+    if "writeSwarm" not in options:
+        return []
+    return ["--write-swarm" if options["writeSwarm"] is True else "--no-write-swarm"]
+
+
+def _write_manifest(logs: Path, manifest: dict[str, Any]) -> tuple[Path, bytes]:
+    data = json.dumps(manifest, indent=2).encode("utf-8")
+    logs.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="ui-job-", suffix=".json", dir=logs)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    return Path(name), hashlib.sha256(data).digest()
+
+
+def _retry_options(p: dict[str, Path], body: dict[str, Any], previous_exit: int | None) -> dict[str, Any]:
+    from civitmatrix.cli import _env_bool, _retry_disk_floor
+
+    # A later CLI run can share all four headline fields. Matching labels
+    # aren't a run ID, no matter how hard my lazy ass squints at them.
+    legacy = False
+    try:
+        saved = json.loads(p["job"].read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        # Legacy defaults are for no child at all. A successful maintenance
+        # command says precisely squat about the batch's destination.
+        legacy = _run_proc is None
+        if legacy:
+            saved = {}
+        else:
+            # A failed child may never have held a lease. Its manifest proves
+            # a click, not admission, however pretty the damn JSON looks.
+            path = getattr(_run_proc, "_civitmatrix_manifest", None)
+            if previous_exit != 0 or not isinstance(path, Path) or path.parent != p["logs"]:
+                raise ValueError("No successful batch manifest for previous child")
+            # A partial rewrite can still parse just fine, minus dryRun.
+            data = path.read_bytes()
+            if hashlib.sha256(data).digest() != getattr(_run_proc, "_civitmatrix_digest", None):
+                raise ValueError("Batch manifest changed")
+            saved = json.loads(data)
+    if not legacy:
+        # JobState publishes 'starting' before batch metadata. A lock path
+        # alone is no destination, even if startup has since failed.
+        out = saved.get("outDir") if isinstance(saved, dict) else None
+        if not isinstance(out, str) or not out.strip() or "\0" in out:
+            raise ValueError("Missing batch destination")
+    # Heal publishes its own output directory but doesn't own batch failures.
+    if not isinstance(saved, dict) or saved.get("mode") not in (None, "batch"):
+        raise ValueError("Invalid batch retry context")
+    # Only the failure journal selects work. Copy filters into a private
+    # snapshot; never hand the child a mutable job.json or old selections.
+    keys = (*PRESET_KEYS, "outDir", "matchBaseVersion", "updateOnly", "dryRun", "writeSwarm")
+    options = {key: saved[key] for key in keys if key in saved}
+    options["retryOnly"] = True
+    options["diskFloorGib"] = _retry_disk_floor(saved.get("diskFloorGib"))
+    if saved.get("modelType"):
+        options["type"] = saved["modelType"]
+    if "writeSwarm" in body:
+        options["writeSwarm"] = body["writeSwarm"]
+    options["keepOldVersions"] = bool(saved.get("keepOldVersions") or body.get("keepOldVersions"))
+    # Retry verifies, but opting back into hashes must not opt back into cleanup.
+    options["libraryCleanup"] = (
+        saved.get("libraryCleanup") is True and not saved.get("skipVerify")
+        and body.get("libraryCleanup", True) is True and not _env_bool("SKIP_VERIFY", False)
+    )
+    return options
+
+
+def _batch_flags(options: dict[str, Any]) -> list[str]:
+    argv = _swarm_args(options)
+    if options.get("dryRun"):
+        argv.append("--dry-run")
+    if options.get("updateOnly"):
+        argv.append("--update-only")
+    if options.get("keepOldVersions"):
+        argv.append("--keep-old-versions")
+    if "matchBaseVersion" in options:
+        argv.append("--match-base-version" if options["matchBaseVersion"] else "--no-match-base-version")
+    return argv
+
+
 def _spawn_run(
-    argv: list[str], root: Path, *, before_spawn: Callable[[], None] | None = None
+    argv: list[str], root: Path, *, manifest: tuple[Path, bytes] | None = None,
+    before_spawn: Callable[[int | None], tuple[Path, bytes]] | None = None,
 ) -> dict[str, Any]:
     global _run_proc
     # Keep admission and spawn in one critical section, including the callback.
     # Locking only the check invites a two-process shitshow. Nice try, click goblin.
     with _run_lock:
-        if _run_proc is not None and _run_proc.poll() is None:
+        previous_exit = _run_proc.poll() if _run_proc is not None else None
+        if _run_proc is not None and previous_exit is None:
             return {"ok": False, "error": "a run is already active", "pid": _run_proc.pid}
         if before_spawn is not None:
-            before_spawn()
+            manifest = before_spawn(previous_exit)
         logs = root / "logs"
         logs.mkdir(parents=True, exist_ok=True)
+        categorize = "--categorize" in argv
+        previous = (_read_json(logs / "job.json") or {}).get("runId") if categorize else None
         run_log_path = logs / "ui-run.log"
         with run_log_path.open("a", encoding="utf-8") as run_log:
             run_log.write(f"\n--- spawn {' '.join(argv)} ---\n")
@@ -399,16 +455,23 @@ def _spawn_run(
                 stderr=subprocess.STDOUT,
             )
             # Keep the admitted immutable input with its child, never in LORA_DIR.
-            _run_proc._civitmatrix_manifest = (  # type: ignore[attr-defined]
-                Path(argv[argv.index("--job-manifest") + 1])
-                if "--job-manifest" in argv else None
+            _run_proc._civitmatrix_manifest = manifest[0] if manifest else None  # type: ignore[attr-defined]
+            _run_proc._civitmatrix_digest = manifest[1] if manifest else None  # type: ignore[attr-defined]
+            # Categorize never writes job.json. Keep the actual exit attached
+            # to its child, not the last batch's shiny but irrelevant DONE.
+            _run_proc._civitmatrix_categorize = (  # type: ignore[attr-defined]
+                ("--apply" in argv, previous) if categorize else None
             )
         # Catch immediate CLI crashes (import/argparse) so the UI can show them.
         time.sleep(0.35)
         code = _run_proc.poll()
         if code is not None:
             pid = _run_proc.pid
-            _run_proc = None
+            if code == 0 or categorize:
+                result = {"ok": code == 0, "pid": pid, "exitCode": code}
+                if code:
+                    result["error"] = f"categorize failed (exit {code})"
+                return result
             tail = _tail_ui_run_log(run_log_path)
             err = f"run exited immediately (exit {code})"
             if "Traceback" in tail or "Error" in tail:
@@ -504,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/retry-failed":
             from civitmatrix.logging_io import RunLogger
 
-            n = len(RunLogger(p["logs"]).load_failed_model_ids())
+            n = sum(map(len, RunLogger(p["logs"]).load_failed_selection().values()))
             if n <= 0:
                 _json_response(
                     self,
@@ -515,40 +578,22 @@ class Handler(BaseHTTPRequestHandler):
                     },
                 )
                 return
-            argv = ["--cli", "--retry-failed", "--concurrency", "2"]
-            if isinstance(body, dict) and body.get("writeSwarm"):
-                argv.append("--write-swarm")
-            def prepare_retry() -> None:
-                try:
-                    job = json.loads(p["job"].read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    job = {}
-                if not isinstance(job, dict):
-                    job = {}
-                manifest_path = getattr(_run_proc, "_civitmatrix_manifest", None)
-                manifest = {}
-                if isinstance(manifest_path, Path) and manifest_path.parent == p["logs"]:
-                    try:
-                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        pass
-                if not isinstance(manifest, dict):
-                    manifest = {}
-                # A CLI-created status may supersede the last UI child's context.
-                if manifest and all(
-                    key not in job or job[key] == manifest.get(saved)
-                    for key, saved in (("outDir", "outDir"), ("modelType", "type"), ("baseModel", "baseModel"), ("sort", "sort"))
-                ):
-                    argv.extend(["--job-manifest", str(manifest_path), "--out", str(manifest["outDir"])])
-                else:
-                    for key, flag in (("outDir", "--out"), ("modelType", "--type"), ("baseModel", "--base-model"), ("sort", "--sort")):
-                        if isinstance(job.get(key), str) and job[key]:
-                            argv.extend([flag, job[key]])
-                request_resume_cli(p["logs"], p["job"])
+            argv = ["--cli", "--retry-failed", "--resume-partials", "--no-skip-verify", "--concurrency", "2"]
 
-            out = _spawn_run(argv, p["root"], before_spawn=prepare_retry)
-            if out.get("ok") is not False:
-                out["message"] = f"Retrying {n} failed model(s)."
+            def prepare_retry(previous_exit: int | None) -> tuple[Path, bytes]:
+                # Only the child clears stale controls, after acquiring both leases.
+                options = _retry_options(p, body, previous_exit)
+                manifest = _write_manifest(p["logs"], options)
+                argv.extend(["--job-manifest", str(manifest[0])])
+                argv.extend(_batch_flags(options))
+                return manifest
+
+            try:
+                out = _spawn_run(argv, p["root"], before_spawn=prepare_retry)
+            except (OSError, ValueError, RecursionError):
+                out = {"ok": False, "error": "Cannot recover batch settings or start retry. Check the last job."}
+            if out.get("ok") is not False and out.get("exitCode") is None:
+                out["message"] = f"Retrying {n} failed selection(s)."
             _json_response(self, 200, out)
             return
         if path == "/api/heal":
@@ -650,6 +695,8 @@ class Handler(BaseHTTPRequestHandler):
         os.environ.update(kv)
 
     def _start_run(self, body: dict[str, Any], p: dict[str, Path]) -> dict[str, Any]:
+        from civitmatrix.cli import _env_bool, _env_disk_floor
+
         with _run_lock:
             if _run_proc is not None and _run_proc.poll() is None:
                 return {"ok": False, "error": "a run is already active", "pid": _run_proc.pid}
@@ -659,13 +706,14 @@ class Handler(BaseHTTPRequestHandler):
                     "missingCli": True,
                     "error": "CLI --update-only is not available in this build yet.",
                 }
+            try:
+                download_all = parse_selection(body) is None
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             dirs = load_directories(p["dirs"])
             model_type = str(body.get("type") or "All")
             out_dir = path_for_type(dirs, model_type)
-            selection = body.get("selection") or []
-            download_all = bool(body.get("downloadAll"))
-            if download_all:
-                selection = []
+            selection = [] if download_all else body["selection"]
             manifest = {
                 "type": model_type,
                 "baseModel": body.get("baseModel") or "All",
@@ -687,32 +735,34 @@ class Handler(BaseHTTPRequestHandler):
                 "outDir": str(out_dir),
                 "selection": selection,
                 "downloadAll": download_all,
-                "libraryCleanup": bool(body.get("libraryCleanup", True)),
+                # The fallback must remember the child's guardrails, not
+                # tomorrow's environment or a browser's creative suggestions.
+                "diskFloorGib": _env_disk_floor(),
+                "skipVerify": _env_bool("SKIP_VERIFY", False),
+                "libraryCleanup": body.get("libraryCleanup", True) is True,
                 "keepOldVersions": bool(body.get("keepOldVersions", False)),
+                "updateOnly": bool(body.get("updateOnly")),
+                "dryRun": bool(body.get("dryRun")),
+                # Pin Populate's base despite contrary shell defaults.
+                "matchBaseVersion": not is_all_filter(body.get("baseModel")),
             }
-            p["logs"].mkdir(parents=True, exist_ok=True)
-            fd, name = tempfile.mkstemp(prefix="ui-job-", suffix=".json", dir=p["logs"])
-            manifest_path = Path(name)
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(manifest, stream, indent=2)
+            if "writeSwarm" in body:
+                manifest["writeSwarm"] = body["writeSwarm"] is True
+            snapshot = _write_manifest(p["logs"], manifest)
             argv = [
                 "--cli",
                 "--job-manifest",
-                str(manifest_path),
+                str(snapshot[0]),
                 "--concurrency",
                 str(body.get("concurrency") or 2),
+                "--disk-floor-gib",
+                str(manifest["diskFloorGib"]),
+                "--skip-verify" if manifest["skipVerify"] else "--no-skip-verify",
                 "--out",
                 str(out_dir),
             ]
-            if body.get("dryRun"):
-                argv.append("--dry-run")
-            if body.get("keepOldVersions"):
-                argv.append("--keep-old-versions")
-            if body.get("writeSwarm"):
-                argv.append("--write-swarm")
-            if body.get("updateOnly"):
-                argv.append("--update-only")
-            return _spawn_run(argv, p["root"])
+            argv.extend(_batch_flags(manifest))
+            return _spawn_run(argv, p["root"], manifest=snapshot)
 
     def _start_categorize(self, body: dict[str, Any], p: dict[str, Path]) -> dict[str, Any]:
         if not _cli_has_option("--categorize"):
@@ -726,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
         out_dir = path_for_type(dirs, model_type)
         argv = ["--cli", "--categorize", "--out", str(out_dir)]
         # CLI defaults to dry-run plan; --apply performs moves.
-        if body.get("apply"):
+        if body.get("apply") is True:
             argv.append("--apply")
         return _spawn_run(argv, p["root"])
 
@@ -737,8 +787,11 @@ class Handler(BaseHTTPRequestHandler):
         argv = ["--cli", "--heal", "--out", str(out_dir)]
         if body.get("refreshSidecars"):
             argv.append("--refresh-sidecars")
-        if body.get("writeSwarm"):
-            argv.append("--write-swarm")
+        argv.extend(_swarm_args(body))
+        if body.get("libraryCleanup", True) is not True:
+            argv.append("--no-library-cleanup")
+        if body.get("keepOldVersions"):
+            argv.append("--keep-old-versions")
         if body.get("purgeOrphans"):
             argv.append("--purge-orphans")
         if body.get("dryRun"):
@@ -756,13 +809,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             snap = build_status_snapshot(p["logs"], p["job"])
             with _run_lock:
-                alive = _run_proc is not None and _run_proc.poll() is None
+                code = _run_proc.poll() if _run_proc is not None else None
+                alive = _run_proc is not None and code is None
                 pid = _run_proc.pid if alive and _run_proc else None
+                context = getattr(_run_proc, "_civitmatrix_categorize", None)
+                categorize = None
+                if _run_proc is not None and isinstance(context, tuple):
+                    apply, previous = context
+                    # Yield the status panel to a newer CLI job after exit.
+                    if alive or (snap or {}).get("runId") == previous:
+                        categorize = {"pid": _run_proc.pid, "apply": apply, "exitCode": code}
             _json_response(
                 self,
                 200,
                 {
                     "job": snap,
+                    "categorize": categorize,
                     "uiRunAlive": alive,
                     "uiRunPid": pid,
                     "retryableFailures": _retryable_failure_count(p["failed"]),

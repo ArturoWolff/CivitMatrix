@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from civitmatrix.indexer import FileBinding, file_binding
 from civitmatrix.logging_io import utc_now
 from civitmatrix.preview_media import find_preview_path
 
@@ -145,8 +147,9 @@ def swarm_architecture_for(
 def preserve_cached_publisher(
     candidate: dict[str, Any], sources: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Recover only an omitted author, using every existing install-identity slot."""
-    from civitmatrix.indexer import cm_install_identity
+    """Recover only omitted display credit, never supply missing variant evidence."""
+    from civitmatrix.indexer import cm_credit_identity, cm_file_variant, compatible_sources
+    from civitmatrix.version_prune import cleanup_conflict
 
     author = candidate.get("AuthorUsername")
     if author is not None and (not isinstance(author, str) or author.strip()):
@@ -155,11 +158,12 @@ def preserve_cached_publisher(
     # Metadata detective: "same vibe" is not a fucking primary key.
     matches: dict[str, str] = {}
     for source in sources:
-        identity = cm_install_identity(source)
-        if identity is None:
+        identity = cm_credit_identity(source)
+        if identity is None or cleanup_conflict(source):
             continue
         probe = {**candidate, "AuthorUsername": source["AuthorUsername"]}
-        if cm_install_identity(probe) == identity:
+        if (cm_credit_identity(probe) == identity and cm_file_variant(probe) == cm_file_variant(source)
+                and compatible_sources(probe, source)):
             matches[identity[2]] = source["AuthorUsername"]
     # Ambiguous credit stays unresolved; we are not playing author roulette.
     if len(matches) != 1:
@@ -167,24 +171,58 @@ def preserve_cached_publisher(
     return {**candidate, "AuthorUsername": next(iter(matches.values()))}
 
 
-def write_cm_info(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    """Save remote metadata without replacing Stability Matrix's user-owned block."""
+def write_sidecar_json(path: Path, payload: dict[str, Any], expected: FileBinding | None) -> None:
+    """Finish encoding and close the temp file before publishing, including on Windows."""
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    tmp = Path(stream.name)
     try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
-        # Keep the existing ability to rebuild missing or unreadable JSON.
+        with stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        if file_binding(path) != expected:
+            raise OSError(f"Sidecar changed during save: {path}")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_cm_info(path: Path, payload: dict[str, Any], *, expected: FileBinding | None = None) -> dict[str, Any]:
+    """Save remote metadata without replacing Stability Matrix's user-owned settings."""
+    before = file_binding(path)
+    if expected is not None and before != expected:
+        raise OSError(f"Sidecar changed before save: {path}")
+    try:
+        current = json.loads(path.read_text(encoding="utf-8-sig")) if before else None
+    except json.JSONDecodeError:
+        # Keep the explicit writer's legacy recovery for syntactically broken JSON.
         current = None
     result = dict(payload)
     if isinstance(current, dict):
         # SM 2.17 stores categories and scan opt-out here. Read the whole block
         # at save time, not from an earlier API lookup's snapshot. It's the
         # user's damn data, including fields we don't understand yet.
-        if "User" in current:
-            result["User"] = current["User"]
-        else:
-            result.pop("User", None)
-    path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        for key in ("User", "UserTitle", "InferenceDefaults"):
+            if key in current:
+                result[key] = current[key]
+            elif result.get(key) is not None or key == "User":
+                result.pop(key, None)
+    write_sidecar_json(path, result, before)
     return result
+
+
+def cm_remote_fields(model, version, file_info, base_url) -> dict[str, Any]:
+    """Use the same evidence before download and after a cold index reload."""
+    # Defaults are fine for display. Guessing SafeTensor/LORA for cleanup is
+    # how we end up deleting a perfectly good model on a damn hunch.
+    return {
+        "ModelId": model.get("id"), "VersionId": version.get("id"),
+        "BaseModel": version.get("baseModel"), "ModelType": model.get("type"),
+        "AuthorUsername": (model.get("creator") or {}).get("username"),
+        "RemoteFileName": file_info.get("name"), "RemoteFileId": file_info.get("id"),
+        "RemoteFileType": file_info.get("type"),
+        "FileMetadata": {"fp": None, "size": None, **(file_info.get("metadata") or {})},
+        "Source": 0,
+        "SourceUrl": civit_model_source_url(base_url, model.get("id"), version.get("id")),
+    }
 
 
 def build_cm_info(
@@ -197,35 +235,21 @@ def build_cm_info(
     base_url: str = "",
 ) -> dict[str, Any]:
     """Build a Stability Matrix–compatible .cm-info.json payload."""
-    creator = model.get("creator") or {}
     stats = model.get("stats") or {}
     hashes = file_info.get("hashes") or {}
-    meta = file_info.get("metadata") or {}
     tags = model.get("tags") or []
     tag_names = [t if isinstance(t, str) else t.get("name") for t in tags]
     tag_names = [t for t in tag_names if t]
 
     preview = find_preview_path(out_dir, local_stem)
-    source_url = civit_model_source_url(base_url, model.get("id"), version.get("id"))
     return {
-        "ModelId": model.get("id"),
+        **cm_remote_fields(model, version, file_info, base_url),
         "ModelName": model.get("name"),
         "ModelDescription": model.get("description"),
         "Nsfw": bool(model.get("nsfw")),
         "Tags": tag_names,
-        "ModelType": model.get("type") or "LORA",
-        "VersionId": version.get("id"),
         "VersionName": version.get("name"),
         "VersionDescription": version.get("description"),
-        "AuthorUsername": creator.get("username"),
-        "BaseModel": version.get("baseModel"),
-        "RemoteFileName": file_info.get("name"),
-        "RemoteFileId": file_info.get("id"),
-        "FileMetadata": {
-            "fp": meta.get("fp"),
-            "size": meta.get("size"),
-            "format": meta.get("format") or "SafeTensor",
-        },
         "ImportedAt": utc_now(),
         "Hashes": {
             "SHA256": hashes.get("SHA256"),
@@ -245,8 +269,6 @@ def build_cm_info(
         "UserTitle": None,
         "ThumbnailImageUrl": str(preview) if preview is not None else None,
         "InferenceDefaults": None,
-        "Source": 0,
-        "SourceUrl": source_url,
     }
 
 

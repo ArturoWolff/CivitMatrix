@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from civitmatrix.client import CivitClient
 from civitmatrix.model_filters import is_all_filter, model_passes_filters, parse_csv_list
@@ -27,9 +27,11 @@ def iter_filtered_models(
     min_downloads: int = 0,
     min_likes: int = 0,
     base_only: bool = False,
+    match_base_version: bool = True,
     max_nsfw_level: int | None = None,
     username: str | None = None,
     on_page: Any = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield models from the API that pass local filter dimensions."""
     inc = parse_csv_list(tag_include) if not isinstance(tag_include, list) else list(tag_include or [])
@@ -42,11 +44,10 @@ def iter_filtered_models(
     fmt = None if is_all_filter(file_format) else file_format
     ckpt = None if is_all_filter(checkpoint_type) else checkpoint_type
     api_user = username
-    local_users: list[str] | None = None
     if api_user is None and len(user_list) == 1:
         api_user = user_list[0].lstrip("@")
-    elif len(user_list) > 1:
-        local_users = [u.lstrip("@") for u in user_list]
+    elif api_user and not user_list:
+        user_list = [api_user]
 
     for model in client.iter_models(
         base_model=base_model,
@@ -56,13 +57,18 @@ def iter_filtered_models(
         username=api_user,
         checkpoint_type=ckpt,
         on_page=on_page,
+        should_stop=should_stop,
     ):
+        if should_stop and should_stop():
+            return
         if not model_passes_filters(
             model,
             tag_include=inc,
             tag_exclude=exc,
             category=cat,
-            users=local_users,
+            # The API prefilter saves bandwidth; it can't vouch for a damn
+            # thing. Reject missing and conflicting credits just as on replay.
+            users=user_list,
             users_deny=deny_list,
             file_format=fmt,
             updated_from=updated_from,
@@ -71,6 +77,7 @@ def iter_filtered_models(
             min_likes=min_likes,
             base_model=base_model,
             base_only=base_only,
+            match_base_version=match_base_version,
             max_nsfw_level=max_nsfw_level,
         ):
             continue

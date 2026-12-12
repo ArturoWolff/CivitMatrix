@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from civitmatrix.indexer import file_binding
+
 
 def sniff_preview_suffix(data: bytes) -> str:
     """Return filename suffix including leading dot, e.g. '.preview.mp4'."""
@@ -71,14 +73,17 @@ def finalize_preview_file(tmp_path: Path, out_dir: Path, stem: str) -> Path:
     Move a downloaded preview temp file to `{stem}.preview.<ext>` based on content.
     Removes any other `{stem}.preview.*` siblings so stale wrong extensions don't linger.
     """
-    data = tmp_path.read_bytes()[:64]
-    suffix = sniff_preview_suffix(data)
+    before = file_binding(tmp_path)
+    with tmp_path.open("rb") as stream:
+        suffix = sniff_preview_suffix(stream.read(12))
+    if before is None or file_binding(tmp_path) != before:
+        raise OSError("Preview changed during inspection")
     final = out_dir / f"{stem}{suffix}"
-    for old in iter_preview_paths(out_dir, stem):
-        if old.resolve() == tmp_path.resolve():
-            continue
-        old.unlink(missing_ok=True)
-    if final.exists() and final.resolve() != tmp_path.resolve():
-        final.unlink()
+    # Publish first. If replace fails, the previous preview is still useful;
+    # my brilliant unlink-first plan left a whole lot of fuck-all instead.
     tmp_path.replace(final)
+    for other in PREVIEW_SUFFIXES:
+        old = out_dir / f"{stem}{other}"
+        if old != final and not old.is_symlink() and old.is_file():
+            old.unlink(missing_ok=True)
     return final

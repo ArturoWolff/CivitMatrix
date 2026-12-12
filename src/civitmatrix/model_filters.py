@@ -5,6 +5,37 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any, Iterable
 
+from civitmatrix.indexer import is_indexed_weight_name, matching_versions, pick_primary_file, positive_id
+
+
+def parse_selection(body: dict[str, Any], *, legacy_batch: bool = False) -> dict[int, list] | None:
+    """None means catalog. An invalid shopping list never means the whole damn store."""
+    if not isinstance(body, dict):
+        raise ValueError("Expected a job object")
+    if legacy_batch and 'downloadAll' not in body and 'selection' not in body:
+        return None
+    all_models = body.get('downloadAll', False)
+    rows = body.get('selection', [])
+    if not isinstance(all_models, bool) or not isinstance(rows, list):
+        raise ValueError("Expected boolean downloadAll and a selection list")
+    if not rows and not all_models:
+        raise ValueError("Select models or enable downloadAll")
+    picks: dict[int, list] = {}
+    for row in rows:
+        if not isinstance(row, dict) or (mid := positive_id(row.get('modelId'))) is None:
+            raise ValueError("Invalid selection modelId")
+        # Only an old model-only row means latest. A misspelled versionIds,
+        # explicit null or empty pick has no business choosing a release.
+        specs = ['latest'] if row.keys() == {'modelId'} else row.get('versionIds')
+        if not isinstance(specs, list) or not specs:
+            raise ValueError("Expected a non-empty versionIds list")
+        for spec in specs:
+            vid = 'latest' if spec in ('latest', 'Latest') else positive_id(spec)
+            if vid is None:
+                raise ValueError("Invalid selection versionId")
+            picks.setdefault(mid, []).append(vid)
+    return None if all_models else picks
+
 
 def is_all_filter(value: Any) -> bool:
     """True when the filter means 'no constraint' (show everything)."""
@@ -147,28 +178,9 @@ def matches_max_nsfw_level(model: dict[str, Any], max_level: int | None = None) 
         return False
 
 
-_FORMAT_ALIASES: dict[str, set[str]] = {
-    "safetensor": {"safetensor", "safetensors"},
-    "pickletensor": {"pickletensor", "pickle", "pickle tensor"},
-    "pt": {"pt", "pytorch", "torch"},
-    "gguf": {"gguf"},
-    "onnx": {"onnx"},
-    "core ml": {"core ml", "coreml", "mlmodel", "mlpackage"},
-    "coreml": {"core ml", "coreml", "mlmodel", "mlpackage"},
-    "diffusers": {"diffusers"},
-    "other": {"other"},
-}
-
 _FORMAT_EXTS: dict[str, tuple[str, ...]] = {
-    "safetensor": (".safetensors",),
-    "pickletensor": (".pt", ".bin", ".pkl", ".pickle"),
-    "pt": (".pt",),
+    "safetensor": (".safetensors", ".sft"),
     "gguf": (".gguf",),
-    "onnx": (".onnx",),
-    "core ml": (".mlmodel", ".mlpackage"),
-    "coreml": (".mlmodel", ".mlpackage"),
-    "diffusers": (),
-    "other": (),
 }
 
 
@@ -177,30 +189,33 @@ def _normalize_format_key(fmt: str) -> str:
     s = " ".join(s.split())
     if s in {"safe tensor", "safe tensors", "safetensors"}:
         return "safetensor"
-    if s in {"pickle tensor", "pickle tensors", "pickletensors"}:
-        return "pickletensor"
     return s
 
 
-def matches_format(model: dict[str, Any], fmt: str | None) -> bool:
-    """Format dim: SafeTensor / PickleTensor / GGUF / … Empty/All → pass."""
+def file_matches_format(file: dict[str, Any], fmt: str | None) -> bool:
+    # No inventing a .safetensors suffix. That's a hell of a disguise
+    # for an unsupported weight, not evidence of its format.
+    name = file.get('name')
+    if not isinstance(name, str) or not is_indexed_weight_name(name):
+        return False
+    meta = file.get('metadata') or {}
+    if not isinstance(meta, dict):
+        return False
+    declared = {_normalize_format_key(row['format']) for row in (meta, file)
+                if row.get('format') is not None}
+    declared.discard('')
+    # All drops the user's preference, not the damn suffix check.
+    if any(not name.lower().endswith(_FORMAT_EXTS.get(key, ())) for key in declared):
+        return False
     if is_all_filter(fmt):
         return True
     want = _normalize_format_key(str(fmt))
-    aliases = _FORMAT_ALIASES.get(want, {want})
-    exts = _FORMAT_EXTS.get(want, ())
-    for ver in model.get("modelVersions") or []:
-        for f in ver.get("files") or []:
-            meta = f.get("metadata") or {}
-            fmt_val = _normalize_format_key(meta.get("format") or f.get("format") or "")
-            if fmt_val in aliases or any(a in fmt_val for a in aliases if a):
-                return True
-            name = str(f.get("name") or "").lower()
-            if exts and any(name.endswith(ext) for ext in exts):
-                return True
-            if want == "diffusers" and ("diffusers" in name or "/unet/" in name):
-                return True
-    return False
+    return name.lower().endswith(_FORMAT_EXTS.get(want, ())) and (not declared or want in declared)
+
+
+def matches_format(model: dict[str, Any], fmt: str | None, base_model: str | None = None) -> bool:
+    """An explicit format must have an installable weight. Empty/All → no format filter."""
+    return is_all_filter(fmt) or bool(matching_versions(model, base_model, fmt))
 
 
 def _parse_iso_date(raw: Any) -> date | None:
@@ -276,6 +291,7 @@ def model_passes_filters(
     min_likes: int = 0,
     base_model: str | None = None,
     base_only: bool = False,
+    match_base_version: bool = True,
     max_nsfw_level: int | None = None,
 ) -> bool:
     return (
@@ -283,7 +299,7 @@ def model_passes_filters(
         and matches_category(model, category)
         and matches_users(model, users)
         and matches_users_deny(model, users_deny)
-        and matches_format(model, file_format)
+        and matches_format(model, file_format, base_model if match_base_version else None)
         and matches_updated_range(model, updated_from=updated_from, updated_to=updated_to)
         and matches_min_stats(model, min_downloads=min_downloads, min_likes=min_likes)
         and matches_base_only(model, base_model, enabled=base_only)
@@ -291,18 +307,14 @@ def model_passes_filters(
     )
 
 
-def summarize_model_for_ui(model: dict[str, Any], *, base_model: str | None = None) -> dict[str, Any]:
+def summarize_model_for_ui(model: dict[str, Any], *, base_model: str | None = None,
+                           file_format: str | None = None) -> dict[str, Any]:
     """Compact row for Populate table."""
     versions_out: list[dict[str, Any]] = []
-    filter_base = base_model if not is_all_filter(base_model) else None
-    for ver in model.get("modelVersions") or []:
-        if filter_base:
-            if (ver.get("baseModel") or "") != filter_base:
-                continue
-        files = ver.get("files") or []
-        primary = next((f for f in files if f.get("primary")), None) or (
-            files[0] if files else {}
-        )
+    for ver in matching_versions(model, base_model, file_format):
+        primary = pick_primary_file(ver, file_format, model_id=positive_id(model.get('id')))
+        if not primary:
+            continue
         size_kb = primary.get("sizeKB")
         versions_out.append(
             {
@@ -312,21 +324,7 @@ def summarize_model_for_ui(model: dict[str, Any], *, base_model: str | None = No
                 "sizeKB": size_kb,
             }
         )
-    if not versions_out and (model.get("modelVersions") or []):
-        # fallback: all versions if none matched base
-        for ver in model.get("modelVersions") or []:
-            files = ver.get("files") or []
-            primary = next((f for f in files if f.get("primary")), None) or (
-                files[0] if files else {}
-            )
-            versions_out.append(
-                {
-                    "id": ver.get("id"),
-                    "name": ver.get("name"),
-                    "baseModel": ver.get("baseModel"),
-                    "sizeKB": primary.get("sizeKB"),
-                }
-            )
+
     creator = (model.get("creator") or {}).get("username")
     return {
         "id": model.get("id"),

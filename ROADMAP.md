@@ -51,7 +51,8 @@ Translations started after 1.0; see the status below.
 - [x] True **base-only** (exclude multi-base models)  
 - [x] Date range (`--updated-from` / `--updated-to`) + NSFW level caps (`--max-nsfw-level`)  
 - [x] Filter presets (JSON under `logs/filter-presets/`; `--filter-preset` + UI Save/Load)  
-- [x] Category + file format dims (CLI + UI)
+- [x] Category and file format filters (CLI + UI); match base and format together in preview and download
+- [x] Preserve explicit version picks and retry failures by version
 
 ## v0.3 — Categorizing
 
@@ -63,7 +64,8 @@ Translations started after 1.0; see the status below.
 ## v0.4 — GUI
 
 - [x] Lightweight local **browser** UI (Win95-flavored; no Electron)  
-- [x] Poll `job.json` / `events.jsonl` only (control plane already shipped)  
+- [x] Poll batch status and events; show Categorize’s own process result rather than the last batch status
+- [x] Keep UI retries separate from full-catalog launches and preserve batch restrictions and disk-space guards
 - [x] Main / Directories / Logs; Start / Cancel / Pause / Resume  
 - [x] Populate + select models; version latest / multi  
 - [x] Filter dims: tags include/exclude, category, users, format, min stats, base-only, NSFW level, presets  
@@ -92,12 +94,14 @@ From [Maintenance Report - August 2026](docs/superpowers/reports/Maintenance-Rep
 - [x] Default `UNet` out dir → SM `DiffusionModels/` (Comfy `diffusion_models`)  
 - [x] Format-aware destinations (preserve `.gguf` / weight extension; index/heal both)  
 - [x] Civit types `CLIP` / `CLIPVision` / `VisionLanguage` in CLI + UI  
-- [x] Listing pagination: `nextCursor` fallback + HTTP 429 / `Retry-After` backoff  
+- [x] Listing pagination: `nextCursor` fallback and HTTP 429 backoff with numeric or HTTP-date `Retry-After` (one-hour ceiling per wait)
 - [x] Docs: opt-in `--write-swarm`; FILTERS types/sort notes  
 - [x] Swarm `modelspec.architecture` write + `--fix-swarm-architecture` backfill  
 
 ## Verified working-library maintenance
 
+- [x] Publish staged downloads without overwriting competing files; require a full advertised BLAKE3 and enabled verification for weight resume
+- [x] Preserve Stability Matrix’s `User`, `UserTitle` and `InferenceDefaults` on sidecar rewrites; keep conflicting copies separate
 - [x] Default verified clone removal and proven same-item predecessor replacement; explicit archiving via `--keep-old-versions` and cleanup opt-out via `--no-library-cleanup`
 - [x] Preserve collection characters, alternate variants, personal weights and partial downloads; no supersession from version-ID order alone
 - [x] Identity-bound stale-hash receipts, actual-payload verification, remote validators and a finite 24-hour refresh when validators are unavailable

@@ -12,6 +12,8 @@ from civitmatrix.indexer import (
     cm_info_basename_stem,
     iter_cm_info_paths,
     iter_weight_paths,
+    load_cm_info,
+    positive_id,
     relative_pair_stem,
     weight_path_for_stem,
 )
@@ -128,16 +130,10 @@ def _check_pair(
     stem: str,
     report: ParityReport,
 ) -> None:
-    try:
-        data = json.loads(info_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    data = load_cm_info(info_path)
+    if data is None:
         report.missing_fields.append(
-            ParityIssue(stem=stem, kind="missing_fields", detail=f"unreadable cm-info: {e}")
-        )
-        return
-    if not isinstance(data, dict):
-        report.missing_fields.append(
-            ParityIssue(stem=stem, kind="missing_fields", detail="cm-info is not an object")
+            ParityIssue(stem=stem, kind="missing_fields", detail="unreadable or malformed cm-info")
         )
         return
 
@@ -204,24 +200,17 @@ def _existing_manifest_version_ids(manifest_path: Path) -> set[int]:
     if not manifest_path.is_file():
         return found
     try:
-        text = manifest_path.read_text(encoding="utf-8")
+        lines = manifest_path.read_bytes().splitlines()
     except OSError:
         return found
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
+            row = json.loads(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
             continue
-        vid = row.get("versionId")
-        if vid is None:
-            continue
-        try:
-            found.add(int(vid))
-        except (TypeError, ValueError):
-            continue
+        vid = positive_id(row.get("versionId")) if isinstance(row, dict) else None
+        if vid is not None:
+            found.add(vid)
     return found
 
 
@@ -250,26 +239,12 @@ def import_sm_manifest(
 
     for info_path in iter_cm_info_paths(out_dir, recursive=recursive):
         scanned += 1
-        try:
-            data = json.loads(info_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        data = load_cm_info(info_path)
+        if data is None or data.get("ModelId") is None or data.get("VersionId") is None:
             skipped_incomplete += 1
             continue
-        if not isinstance(data, dict):
-            skipped_incomplete += 1
-            continue
-        mid = data.get("ModelId")
-        vid = data.get("VersionId")
         blake3 = (data.get("Hashes") or {}).get("BLAKE3")
-        if mid is None or vid is None:
-            skipped_incomplete += 1
-            continue
-        try:
-            version_id = int(vid)
-            model_id = int(mid)
-        except (TypeError, ValueError):
-            skipped_incomplete += 1
-            continue
+        model_id, version_id = int(data["ModelId"]), int(data["VersionId"])
         if version_id in existing:
             skipped_dup += 1
             continue
@@ -295,9 +270,16 @@ def import_sm_manifest(
             "sortHints": sort_hints_from_tags(tags if isinstance(tags, list) else []),
             "source": "sm_library",
         }
+        # Escaped lone surrogates parse as JSON but can't be written as UTF-8.
+        # Reject the row before reserving its version, even in a dry run.
+        try:
+            line = (json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        except (ValueError, TypeError, RecursionError):
+            skipped_incomplete += 1
+            continue
         if not dry_run:
-            with manifest_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            with manifest_path.open("ab") as f:
+                f.write(line)
         existing.add(version_id)
         appended += 1
 

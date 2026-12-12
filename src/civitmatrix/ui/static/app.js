@@ -166,10 +166,37 @@ function listCsv(v) {
   return v == null ? "" : String(v);
 }
 
+function selectBase(name) {
+  const sel = $("#fBase");
+  if (![...sel.options].some(o => o.value === name)) {
+    // Assigning a missing option clears the filter. Surprise: that's All.
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  sel.value = name;
+}
+
 function applyPresetToForm(p) {
   if (!p || typeof p !== "object") return;
-  if (p.type) $("#fType").value = p.type;
-  if (p.baseModel) $("#fBase").value = p.baseModel;
+  // Validate fixed menus before changing anything. An unknown type, for
+  // example, mustn't clear the selection and target the entire models root.
+  const menus = { type: "fType", format: "fFormat", sort: "fSort", category: "fCategory",
+    checkpointType: "fCheckpoint", maxNsfwLevel: "fMaxNsfw" };
+  for (const [key, id] of Object.entries(menus)) {
+    const value = p[key];
+    if (value == null || value === "") continue;
+    if (![...$(`#${id}`).options].some(o => o.value === String(value))) {
+      throw new Error(t("status.badPreset", "Unsupported preset value: {key} = {value}.", { key, value }));
+    }
+  }
+  if (p.type) {
+    $("#fType").value = p.type;
+    // The preset can arrive after we've switched to Logs.
+    $("#maintenanceType").textContent = $("#fType").value;
+  }
+  if (p.baseModel) selectBase(p.baseModel);
   if (p.sort) $("#fSort").value = p.sort;
   if (typeof p.nsfw === "boolean") $("#fNsfw").checked = p.nsfw;
   if (p.format) $("#fFormat").value = p.format;
@@ -235,8 +262,13 @@ async function saveFilterPreset() {
   }
 }
 
+function sizeKB(value) {
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value)) value = Number(value);
+  return Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
+}
+
 function fmtSize(kb) {
-  if (kb == null || kb === "") return "—";
+  if (sizeKB(kb) == null) return "—";
   const mib = Number(kb) / 1024;
   if (mib >= 1) return `${mib.toFixed(1)} MiB`;
   return `${Number(kb).toFixed(0)} KiB`;
@@ -254,11 +286,12 @@ function versionCellHtml(m) {
   const vers = m.versions || [];
   let opts = "";
   for (const v of vers) {
-    opts += `<option value="${v.id}" data-size="${v.sizeKB != null ? v.sizeKB : ""}">${escapeHtml(
-      v.name || String(v.id)
-    )} (${v.id})</option>`;
+    const versionId = positiveId(v.id);
+    if (!versionId) return "";
+    opts += `<option value="${versionId}">${escapeHtml(v.name || versionId)} (${versionId})</option>`;
   }
-  const id = m.id;
+  const id = positiveId(m.id);
+  if (!id) return "";
   return `<div class="ver-cell" data-id="${id}">
     <div class="ver-mode">
       <label><input type="radio" name="vm-${id}" value="latest" checked /> <span data-i18n="preview.latest">latest</span></label>
@@ -271,32 +304,38 @@ function versionCellHtml(m) {
 function rowSizeLabel(m, versionIds) {
   const vers = m.versions || [];
   if (!vers.length) return "—";
-  if (!versionIds || versionIds.length === 0 || (versionIds.length === 1 && versionIds[0] === "latest")) {
+  if (versionIds.length === 1 && versionIds[0] === "latest") {
     return fmtSize(vers[0].sizeKB);
   }
   let total = 0;
   let n = 0;
   for (const id of versionIds) {
     const v = vers.find((x) => String(x.id) === String(id));
-    if (v && v.sizeKB != null) {
-      total += Number(v.sizeKB);
-      n += 1;
-    }
+    const size = sizeKB(v?.sizeKB);
+    if (size == null) return "—";
+    total += size;
+    n += 1;
   }
   if (!n) return "—";
   if (n === 1) return fmtSize(total);
   return `${fmtSize(total)} (${n})`;
 }
 
+function positiveId(value) {
+  if (typeof value === "string" && /^[1-9]\d*$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 function versionIdsForRow(id) {
   const cell = document.querySelector(`.ver-cell[data-id="${id}"]`);
-  if (!cell) return ["latest"];
-  const mode = cell.querySelector('input[type="radio"]:checked');
-  if (!mode || mode.value === "latest") return ["latest"];
-  const sel = cell.querySelector("select.ver");
-  const vals = sel ? [...sel.selectedOptions].map((o) => o.value) : [];
-  const ids = vals.map((v) => Number(v)).filter((n) => Number.isFinite(n));
-  return ids.length ? ids : ["latest"];
+  const mode = cell?.querySelector('input[type="radio"]:checked');
+  if (mode?.value === "latest") return ["latest"];
+  const sel = cell?.querySelector("select.ver");
+  if (mode?.value !== "pick" || !sel) return [];
+  // Ctrl-click can clear the final option. Empty isn't Latest, and a
+  // half-valid shopping list isn't permission to drop the other half.
+  const ids = [...sel.selectedOptions].map(o => positiveId(o.value));
+  return ids.includes(null) ? [] : ids;
 }
 
 function syncVerMode(cell) {
@@ -320,6 +359,18 @@ function updateRowSize(id) {
 function renderModels() {
   const body = $("#modelBody");
   body.innerHTML = "";
+  // IDs also become radio groups and selectors. Validate the entire page
+  // before rendering; rounded IDs could put two picks in the same damn group.
+  const ids = new Set();
+  for (const m of models) {
+    const id = positiveId(m.id);
+    if (!id || ids.has(id) || m.versions.some(v => !positiveId(v.id))) {
+      models = [];
+      updateSelectedLabel();
+      throw new Error(t("status.badId", "Invalid or ambiguous model/version ID."));
+    }
+    ids.add(id);
+  }
   for (const m of models) {
     const tr = document.createElement("tr");
     tr.dataset.id = String(m.id);
@@ -366,8 +417,10 @@ function collectSelection() {
   const out = [];
   for (const chk of $$(".rowchk")) {
     if (!chk.checked) continue;
-    const id = Number(chk.dataset.id);
-    out.push({ modelId: id, versionIds: versionIdsForRow(id) });
+    const id = positiveId(chk.dataset.id);
+    const versionIds = id && versionIdsForRow(id);
+    if (!versionIds?.length) return null;
+    out.push({ modelId: id, versionIds });
   }
   return out;
 }
@@ -406,10 +459,36 @@ async function populate() {
 }
 
 function resetLogTail() {
-  eventCursor = 0;
+  // events.jsonl is append-only. Clearing the view isn't a request for a rerun.
   lastPct = 0;
   const box = $("#logBox");
   if (box) box.textContent = "";
+}
+
+function libraryOptions() {
+  return {
+    writeSwarm: $("#fWriteSwarm").checked,
+    libraryCleanup: $("#fLibraryCleanup").checked,
+    keepOldVersions: $("#fKeepOldVersions").checked,
+  };
+}
+
+let statusSequence = 0;
+let renderedSequence = 0;
+
+function acceptLaunch(data) {
+  if (!data.ok || !data.pid || data.error || (data.exitCode != null && data.exitCode !== 0)) {
+    throw new Error(data.error || "spawn failed");
+  }
+  renderedSequence = ++statusSequence;
+  pendingCategorizePid = null;
+  uiRunAlive = data.exitCode == null;
+  $("#btnStart").disabled = uiRunAlive;
+  if (!uiRunAlive) {
+    // Exit zero means the command finished, not that every file installed.
+    setMessage("status.completed", "Command completed (exit 0).");
+  }
+  return uiRunAlive;
 }
 
 async function startRun() {
@@ -419,6 +498,10 @@ async function startRun() {
   }
   const downloadAll = $("#fDownloadAll").checked;
   const selection = downloadAll ? [] : collectSelection();
+  if (!selection) {
+    setMessage("status.invalidPick", "Check model and version IDs. Pick at least one valid version per checked row.");
+    return;
+  }
   if (!downloadAll && !selection.length) {
     setMessage("status.noSelection", "Nothing selected. Check rows or enable Download all matching filters.");
     return;
@@ -428,7 +511,7 @@ async function startRun() {
     selection,
     downloadAll,
     concurrency: 2,
-    writeSwarm: $("#fWriteSwarm").checked,
+    ...libraryOptions(),
     updateOnly: $("#fUpdateOnly")?.checked || false,
   };
   resetLogTail();
@@ -439,9 +522,7 @@ async function startRun() {
   }
   try {
     const data = await api("/api/run", { method: "POST", body: JSON.stringify(body) });
-    if (data.error || data.ok === false) throw new Error(data.error || "spawn failed");
-    uiRunAlive = true;
-    $("#btnStart").disabled = true;
+    if (!acceptLaunch(data)) return;
     setMessage("status.started", "Run started (pid {pid}). Watch Status / Console.", { pid: data.pid });
   } catch (e) {
     uiRunAlive = false;
@@ -470,11 +551,9 @@ async function retryFailedResume() {
   try {
     const data = await api("/api/retry-failed", {
       method: "POST",
-      body: JSON.stringify({ writeSwarm: $("#fWriteSwarm").checked }),
+      body: JSON.stringify(libraryOptions()),
     });
-    if (data.error || data.ok === false) throw new Error(data.error || "spawn failed");
-    uiRunAlive = true;
-    $("#btnStart").disabled = true;
+    if (!acceptLaunch(data)) return;
     resetLogTail();
     setMessage("status.retryStarted", "Retry+resume started (pid {pid}). Watch Status / Console.", { pid: data.pid });
   } catch (e) {
@@ -484,13 +563,24 @@ async function retryFailedResume() {
   }
 }
 
+function maintenanceTarget() {
+  const type = $("#fType").value;
+  const label = $("#maintenanceType");
+  if (type && type === label.textContent) return type;
+  // Refresh, don't submit. All means the entire damn library here.
+  label.textContent = type;
+  setStatus("Maintenance target changed. Check the Main type before trying again.");
+  return null;
+}
+
 async function healLibrary() {
   if (uiRunAlive) {
     setStatus("A run is already active.");
     return;
   }
+  const type = maintenanceTarget();
+  if (!type) return;
   const refreshSidecars = $("#fRefreshSidecars").checked;
-  const writeSwarm = $("#fWriteSwarm").checked;
   setStatus(
     refreshSidecars
       ? "Starting heal with sidecar refresh (API re-fetch)…"
@@ -499,11 +589,9 @@ async function healLibrary() {
   try {
     const data = await api("/api/heal", {
       method: "POST",
-      body: JSON.stringify({ refreshSidecars, writeSwarm }),
+      body: JSON.stringify({ type, refreshSidecars, ...libraryOptions() }),
     });
-    if (data.error || data.ok === false) throw new Error(data.error || "spawn failed");
-    uiRunAlive = true;
-    $("#btnStart").disabled = true;
+    if (!acceptLaunch(data)) return;
     resetLogTail();
     setStatus(`Heal started (pid ${data.pid}). Watch Status / Console.`);
   } catch (e) {
@@ -586,12 +674,16 @@ async function saveDirectories() {
 async function loadFailures() {
   try {
     const data = await api("/api/failures");
-    failRowsAll = data.all || [];
-    failRowsRetryable = data.retryable || [];
+    if (data.error || !Array.isArray(data.all) || !Array.isArray(data.retryable)) {
+      throw new Error(data.error || "Invalid failures response");
+    }
+    failRowsAll = data.all;
+    failRowsRetryable = data.retryable;
     renderFailures();
     $("#logFails").textContent = `Failures (retryable): ${failRowsRetryable.length} · all: ${failRowsAll.length}`;
   } catch (e) {
     $("#logFails").textContent = `Failures: error (${e.message})`;
+    throw e;
   }
 }
 
@@ -675,23 +767,45 @@ function exportVisibleFailures(kind) {
   setStatus(`Exported ${failVisibleRows.length} failure row(s) as ${name}.`);
 }
 
+let pendingCategorizePid = null;
+
+function showCategorize({ pid, apply, exitCode }, launched = false) {
+  const label = apply ? "Categorize apply" : "Categorize dry-run";
+  uiRunAlive = exitCode == null;
+  $("#btnStart").disabled = uiRunAlive;
+  currentPhase = uiRunAlive ? "RUNNING" : exitCode === 0 ? "DONE" : "ERROR";
+  fallbackModelId = null;
+  $("#runCurrent").textContent = "";
+  $("#runCounts").textContent = "";
+  $("#progBar").style.width = exitCode === 0 ? "100%" : "0%";
+  renderRunLabels();
+  const result = uiRunAlive ? `started (pid ${pid})`
+    : `${exitCode === 0 ? "completed" : "failed"} (exit ${exitCode})`;
+  $("#logJob").textContent = `${label} ${result}.`;
+  if (pendingCategorizePid === pid && (launched || !uiRunAlive)) {
+    setStatus(`${label} ${result}.`);
+    if (!uiRunAlive) pendingCategorizePid = null;
+  }
+}
+
 async function categorizeLibrary(apply) {
   if (uiRunAlive) {
     setStatus("A run is already active.");
     return;
   }
+  const type = maintenanceTarget();
+  if (!type) return;
   const label = apply ? "Categorize apply" : "Categorize dry-run";
   setStatus(`${label}…`);
   try {
     const data = await api("/api/categorize", {
       method: "POST",
-      body: JSON.stringify({ apply: !!apply }),
+      body: JSON.stringify({ apply: !!apply, type }),
     });
-    if (data.error || data.ok === false) throw new Error(data.error || "spawn failed");
-    uiRunAlive = true;
-    $("#btnStart").disabled = true;
-    resetLogTail();
-    setStatus(`${label} started (pid ${data.pid}). Watch Status / Console.`);
+    if (!data.ok || !data.pid) throw new Error(data.error || "spawn failed");
+    renderedSequence = ++statusSequence;
+    pendingCategorizePid = data.pid;
+    showCategorize({ ...data, apply }, true);
   } catch (e) {
     uiRunAlive = false;
     $("#btnStart").disabled = false;
@@ -712,8 +826,18 @@ function renderRunLabels() {
 }
 
 async function pollStatus() {
+  // A slow reply can't rewind a newer launch or poll. Compare against
+  // rendered replies, not requests, or a slow connection starves the UI.
+  const sequence = ++statusSequence;
   try {
     const st = await api("/api/status");
+    if (sequence < renderedSequence) return;
+    renderedSequence = sequence;
+    if (st.retryableFailures != null) {
+      $("#logFails").textContent = `Failures (retryable): ${st.retryableFailures}`;
+    }
+    if (st.categorize) return showCategorize(st.categorize);
+    pendingCategorizePid = null;
     const job = st.job;
     const phase = job ? job.phase || "—" : "IDLE";
     const phaseUp = String(phase).toUpperCase();
@@ -746,9 +870,6 @@ async function pollStatus() {
       : "Job: —";
     uiRunAlive = !!st.uiRunAlive;
     $("#btnStart").disabled = uiRunAlive;
-    if (st.retryableFailures != null) {
-      $("#logFails").textContent = `Failures (retryable): ${st.retryableFailures}`;
-    }
   } catch (_) {
     /* ignore */
   }
@@ -791,18 +912,22 @@ function wireNav() {
       $$(".view").forEach((v) => v.classList.remove("active"));
       $(`#view-${r.value}`).classList.add("active");
       if (r.value === "directories") loadDirectories().catch((e) => setStatus(e.message));
-      if (r.value === "logs") loadFailures().catch((e) => setStatus(e.message));
+      if (r.value === "logs") {
+        $("#maintenanceType").textContent = $("#fType").value;
+        loadFailures().catch((e) => setStatus(e.message));
+      }
     });
   });
 }
 
 async function loadBaseModels() {
   const sel = $("#fBase");
-  const prev = sel.value || "Anima";
   try {
     const data = await api("/api/enums");
     const list = Array.isArray(data.BaseModel) ? data.BaseModel : [];
     if (!list.length) return;
+    // Read after await: the user can switch to All while the API dawdles.
+    const prev = sel.value || "Anima";
     sel.innerHTML = "";
     const all = document.createElement("option");
     all.value = "All";
@@ -816,13 +941,7 @@ async function loadBaseModels() {
       sel.appendChild(opt);
     }
     uiLocale.apply(sel);
-    if (prev === "All" || [...sel.options].some((o) => o.value === prev)) {
-      sel.value = prev;
-    } else if (list.includes("Anima")) {
-      sel.value = "Anima";
-    } else {
-      sel.value = "All";
-    }
+    selectBase(prev);
   } catch (e) {
     setMessage("status.baseList", "Base model list: {error}", { error: e.message });
   }
@@ -868,7 +987,7 @@ function wire() {
   $("#btnExportFailsTxt")?.addEventListener("click", () => exportVisibleFailures("txt"));
   $("#btnExportFailsJsonl")?.addEventListener("click", () => exportVisibleFailures("jsonl"));
   $("#btnClearLog").addEventListener("click", () => {
-    resetLogTail();
+    $("#logBox").textContent = "";
     setStatus("Console cleared.");
   });
   $("#btnRefreshFails").addEventListener("click", () =>

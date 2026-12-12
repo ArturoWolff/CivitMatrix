@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from civitmatrix.indexer import file_binding
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -83,39 +85,47 @@ def probe_cache(
         got = meta.get("key") or {}
         if got != expected:
             return "mismatch", None
-        if not meta.get("complete"):
+        if meta.get("complete") is False:
             return "incomplete", None
-        _validate_jsonl_readable(jsonl_path)
+        if meta.get("complete") is not True or any(type(meta.get(k)) is not int for k in ("pages", "items")):
+            return "corrupt", None
+        pages = items = 0
+        for page in _cached_pages(jsonl_path):
+            pages += 1
+            items += len(page)
+        if pages != meta["pages"] or items != meta["items"]:
+            return "corrupt", None
         return "ok", meta
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return "corrupt", None
 
 
-def _validate_jsonl_readable(jsonl_path: Path) -> None:
-    """Raise if jsonl cannot be fully parsed as page rows (corrupt / unreadable)."""
+def _cached_pages(jsonl_path: Path) -> Iterator[list[dict[str, Any]]]:
+    # Empty results still have one real API page. Zero rows means we
+    # lost the file contents, not that everybody deleted their models.
+    number = 0
+    next_page = None
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
+        for number, line in enumerate(f, 1):
             row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("jsonl row must be a JSON object")
+            if not isinstance(row, dict) or type(row.get("page")) is not int or row["page"] != number:
+                raise ValueError("Invalid cached page sequence")
+            next_page = row.get("nextPage")
+            if "nextPage" not in row or (next_page is not None and not isinstance(next_page, str)):
+                raise ValueError("Invalid cached continuation")
             items = row.get("items")
-            if items is not None and not isinstance(items, list):
-                raise ValueError("jsonl items must be a list")
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise ValueError("Invalid cached models")
+            yield items
+    if not number:
+        raise ValueError("Empty listing cache")
+    if next_page:
+        raise ValueError("Missing final listing page")
 
 
 def iter_cached_models(jsonl_path: Path) -> Iterator[dict[str, Any]]:
-    with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            for item in row.get("items") or []:
-                if isinstance(item, dict):
-                    yield item
+    for page in _cached_pages(jsonl_path):
+        yield from page
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -149,11 +159,14 @@ class ListingCacheWriter:
 
     def begin(self) -> None:
         self.meta_path.parent.mkdir(parents=True, exist_ok=True)
-        self.jsonl_path.write_text("", encoding="utf-8")
         self.pages = 0
         self.items = 0
+        # Revoke the old complete marker *before* truncation. Otherwise
+        # a crash can leave a perfectly credible lie about a blank file.
         self._write_meta(complete=False)
-        self._fh = self.jsonl_path.open("a", encoding="utf-8")
+        if file_binding(self.jsonl_path) is not None:
+            self.jsonl_path.unlink()
+        self._fh = self.jsonl_path.open("x", encoding="utf-8")
 
     def append_page(
         self,

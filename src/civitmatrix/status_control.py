@@ -39,9 +39,13 @@ def _lock_snapshot(out_dir: str | None) -> dict[str, Any]:
     if not path.exists():
         return {"present": False, "alive": False, "path": str(path), "pid": None, "runId": None}
     info = _read_json(path) or {}
-    pid = int(info.get("pid") or 0)
+    # The inode outlives the lease. A perfectly healthy release leaves the
+    # damn file there so the next writer locks the same inode.
+    held = info.get("held")
+    pid = 0 if held is False else int(info.get("pid") or 0)
     return {
         "present": True,
+        "held": held,
         "alive": pid_alive(pid),
         "path": str(path),
         "pid": pid or None,
@@ -99,7 +103,9 @@ def format_status_human(snapshot: dict[str, Any]) -> str:
         current_s = "(none)"
     flags = snapshot.get("flags") or {}
     lock = snapshot.get("lock") or {}
-    if lock.get("present"):
+    if lock.get("held") is False:
+        lock_s = "released"
+    elif lock.get("present"):
         alive = "alive" if lock.get("alive") else "stale"
         lock_s = f"held pid={lock.get('pid')} ({alive})"
     else:

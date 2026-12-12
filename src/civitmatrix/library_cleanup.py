@@ -17,6 +17,7 @@ from civitmatrix.version_prune import (
     collapse_stem_collisions,
     delete_stem_bundle,
     iter_model_sidecars,
+    uncontested_sidecars,
 )
 
 
@@ -33,10 +34,11 @@ def cleanup_working_library(
     emit = log if log is not None else lambda message: None
     if out_dir.name == 'My Loras' or (cancel_check and cancel_check()):
         return output
-    rows = list(iter_model_sidecars(out_dir, recursive=True))
+    census = {}
+    rows = list(iter_model_sidecars(out_dir, recursive=True, census=census))
     removed_stems = set()
     for candidate in collapse_stem_collisions(out_dir, dry_run=dry_run,
-                                             allow_delete=not dry_run, sidecars=rows):
+                                             allow_delete=not dry_run, sidecars=rows, census=census):
         record = {key: value for key, value in candidate.items() if key not in ('infoPath', 'identity')}
         record['kind'] = 'duplicate'
         output.append(record)
@@ -48,9 +50,11 @@ def cleanup_working_library(
         return output
 
     families = defaultdict(list)
-    for path, data in rows:
+    remaining = ((path, data) for path, data in rows
+                 if relative_pair_stem(out_dir, path, cm_info=True) not in removed_stems)
+    for path, data in uncontested_sidecars(remaining):
         stem = relative_pair_stem(out_dir, path, cm_info=True)
-        if stem in removed_stems or 'My Loras' in Path(stem).parts:
+        if 'My Loras' in Path(stem).parts:
             continue
         identity = cm_install_identity(data)
         if identity is None:
@@ -98,7 +102,7 @@ def cleanup_working_library(
         if not dry_run:
             # Verify again at the mutation boundary, not merely during planning.
             if not _verified_pair_unchanged(out_dir, (stem, data, old_verified),
-                                             (survivor_stem, survivor_data, keep_verified)):
+                                             (survivor_stem, survivor_data, keep_verified), census):
                 continue
             delete_stem_bundle(out_dir, stem, preserve_temps=True)
             record['deleted'] = not (out_dir / f'{stem}.cm-info.json').exists()

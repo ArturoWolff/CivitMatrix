@@ -35,7 +35,7 @@ CivitMatrix:
 2. Picks the newest version that matches your base model
 3. Downloads weights into your SM Models folder
 4. Writes **SM-native sidecars**: `.cm-info.json` (with `SourceUrl`) + preview (extension matches real media type); optional `.swarm.json` with `--write-swarm` / `WRITE_SWARM=1`
-   Existing Stability Matrix 2.17 `User` metadata (including categories) is preserved when CivitMatrix rewrites a sidecar.
+   When rewriting a readable sidecar, CivitMatrix preserves Stability Matrix 2.17’s `User` block (including categories), `UserTitle` and `InferenceDefaults`.
 5. Skips what you already have; logs failures for later retries
 6. Opens a **local Win95 batch UI** by default (`127.0.0.1`) and exposes a **live control plane** (`job.json`, cancel / pause / status) for long CLI runs
 
@@ -85,6 +85,7 @@ LORA_DIR=/path/to/StabilityMatrix/Data/Models/Lora
 ```bash
 chmod +x run.sh
 ./run.sh                         # opens local Win95 UI on 127.0.0.1:7860
+./run.sh --ui --no-open          # serve the UI without opening a browser
 ./run.sh --cli --dry-run --limit 5
 ./run.sh --cli                   # headless full batch
 ```
@@ -93,6 +94,7 @@ chmod +x run.sh
 
 ```powershell
 .\run.ps1                        # opens local Win95 UI
+.\run.ps1 --ui --no-open         # serve the UI without opening a browser
 .\run.ps1 --cli --dry-run --limit 5
 .\run.ps1 --cli
 ```
@@ -181,7 +183,7 @@ Downloads land as:
 
 ```text
 YourModels/Lora/
-  my-lora.safetensors    # or .gguf / .sft when that is the primary file
+  my-lora.safetensors    # or .gguf / .sft, matching the selected file
   my-lora.cm-info.json   # SourceUrl → Civit model page
   my-lora.swarm.json     # optional: --write-swarm / WRITE_SWARM=1
   my-lora.preview.png    # or .jpeg / .webp / .mp4 — sniffed from content
@@ -205,7 +207,9 @@ Deep dive: [docs/STABILITY-MATRIX.md](docs/STABILITY-MATRIX.md)
 | `logs/cancel.request` / `pause.request` | Flags written by `--cancel` / `--pause` |
 | `<out>/.civitmatrix.lock` | Status for a kernel-held writer lease; retained after release |
 
-Preview/temp purging requires `--allow-deletions`; normal library cleanup does not authorize orphan removal, partial removal or damaged-weight replacement. **Weight** `*.safetensors.partial` / `*.gguf.partial` / `*.sft.partial` are kept for HTTP Range resume. `--dry-run` never deletes. Use `--no-resume-partials` to force a full re-get; `--keep-partials` also keeps preview temps.
+**Before downloading:** use a filesystem that supports hard links. Batch installs use them to publish files without overwriting a name another writer just claimed. `All` formats means SafeTensor (`.safetensors`, `.sft`) and GGUF (`.gguf`) only. [Filter and version selection](docs/FILTERS.md#formats).
+
+Startup temp purging requires `--allow-deletions` and keeps weight partials. Batch downloads resume only with verification enabled and a full advertised BLAKE3; otherwise they start fresh. `--no-resume-partials` forces a fresh transfer. `--keep-partials` also keeps preview temps at startup. `--dry-run` never deletes.
 
 Catalog processing is **streamed**: models are submitted to the worker pool as listing pages arrive (no full catalog in RAM). Complete local installs with matching publisher, version and file identity are skipped on restart. The recursive scan follows directory aliases once, including libraries on another drive. Equal hashes across different releases or authors do not collapse those releases.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import threading
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ class CancelGate:
     def __init__(self, logs_dir: Path) -> None:
         self.path = logs_dir / CANCEL_NAME
         self._event = threading.Event()
+        self.disk_full = threading.Event()
+        self.aborted = threading.Event()
         self._lock = threading.Lock()
         self._source: str | None = None
         self._sigint_armed = False
@@ -28,6 +31,9 @@ class CancelGate:
     def clear(self) -> None:
         self.path.unlink(missing_ok=True)
         self._event.clear()
+        self.disk_full.clear()
+        self.aborted.clear()
+        self._sigint_armed = False
         with self._lock:
             self._source = None
 
@@ -46,8 +52,22 @@ class CancelGate:
         self._event.set()
         return payload
 
+    def stop_workers(self, reason: str) -> None:
+        # Wake pause waiters too, but don't forge a user cancellation just
+        # because the disk ran out of room for our crap.
+        if reason == "disk_full":
+            self.disk_full.set()
+        elif reason == "cancelled":
+            self._event.set()
+
+    def failed(self) -> bool:
+        return self.disk_full.is_set() or self.aborted.is_set()
+
     def is_requested(self) -> bool:
-        if self._event.is_set():
+        return self.failed() or self.is_cancelled()
+
+    def is_cancelled(self) -> bool:
+        if self._sigint_armed or self._event.is_set():
             return True
         if self.path.exists():
             self._event.set()
@@ -56,6 +76,8 @@ class CancelGate:
 
     @property
     def source(self) -> str | None:
+        if self._sigint_armed:
+            return "sigint"
         with self._lock:
             if self._source:
                 return self._source
@@ -67,21 +89,16 @@ class CancelGate:
         except (OSError, json.JSONDecodeError):
             return "manual"
 
-    def install_sigint(self, run_id_fn: Callable[[], str | None]) -> None:
+    def install_sigint(self, run_id_fn: Callable[[], str | None] | None = None) -> None:
+        # Keep the old callback argument, but never invoke it here. We might
+        # have interrupted JobState, stdout, or even Event.set() under its
+        # own lock. Asking ourselves to unlock it first is a hell of a trap.
         def handler(signum: int, frame: Any) -> None:
-            if self.is_requested() and self._sigint_armed:
-                print(
-                    "\nForce exit on second Ctrl+C (in-flight downloads may be partial).",
-                    flush=True,
-                )
-                raise SystemExit(130)
-            self.request(run_id=run_id_fn(), source="sigint")
+            if self._sigint_armed:
+                # Never unwind a writer lease through an interrupted executor
+                # join. Only process death stops every damn worker together.
+                os._exit(130)
             self._sigint_armed = True
-            print(
-                "\nCancel requested (Ctrl+C). Finishing in-flight downloads, "
-                "then stopping… (Ctrl+C again to force)",
-                flush=True,
-            )
 
         signal.signal(signal.SIGINT, handler)
 

@@ -32,7 +32,8 @@ class BandwidthLimiter:
     def acquire(self, nbytes: int) -> None:
         if nbytes <= 0:
             return
-        while True:
+        remaining = float(nbytes)
+        while remaining > 0:
             with self._lock:
                 if self._rate <= 0:
                     return
@@ -40,11 +41,15 @@ class BandwidthLimiter:
                 elapsed = now - self._updated
                 self._updated = now
                 self._tokens = min(self._capacity, self._tokens + elapsed * self._rate)
-                if self._tokens >= nbytes:
-                    self._tokens -= nbytes
+                # A chunk can dwarf a second's budget. Debit each portion
+                # under the shared lock; waiting for a bigger bucket is futile.
+                spent = min(remaining, self._tokens)
+                self._tokens -= spent
+                remaining -= spent
+                if not remaining:
                     return
-                wait = (nbytes - self._tokens) / self._rate
-            time.sleep(min(wait, 0.25))
+                wait = remaining / self._rate
+            time.sleep(min(max(wait, 1e-6), 0.25))
 
 
 def mib_per_sec_to_bytes(mib_per_sec: float) -> float:

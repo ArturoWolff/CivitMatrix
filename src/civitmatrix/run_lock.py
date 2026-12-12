@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import stat
 import time
-from typing import Any
+from typing import Any, Callable
 
 LOCK_NAME = '.civitmatrix.lock'
 _SCOPE_SCAN_MAX_ENTRIES = 250_000
@@ -234,6 +234,7 @@ class RunLock:
     held: bool = False
     _fds: list[int] = field(default_factory=list, repr=False)
     _registry: Path | None = field(default=None, repr=False)
+    on_release_error: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def acquire(cls, out_dir: Path, run_id: str, *, retries: int = 1) -> RunLock:
@@ -328,6 +329,15 @@ class RunLock:
                     for fd in self._fds:
                         _write_fd(fd, {'lockProtocol': 2, 'pid': 0, 'runId': self.run_id, 'held': False,
                                        'outDir': str(self.out_dir), 'releasedAt': _utc_now()})
+        except Exception as failure:
+            # Last chance to correct job status while we still own the logs.
+            # After unlock that mailbox may belong to another damn writer.
+            if self.on_release_error is not None:
+                try:
+                    self.on_release_error()
+                except Exception as reporting:
+                    raise failure from reporting
+            raise
         finally:
             for fd in reversed(self._fds):
                 try:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import uuid
 from contextlib import ExitStack
@@ -100,6 +101,28 @@ def _env_bool(name: str, default: bool) -> bool:
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_disk_floor() -> float:
+    try:
+        return float(os.environ.get("DISK_FLOOR_GIB", "2"))
+    except ValueError:
+        return 2.0
+
+
+def _retry_disk_floor(recorded: object, override: float | None = None) -> float:
+    # A copied snapshot can land on a machine with a stricter guard. Zero
+    # disables one source, not everybody else's damn safety margin.
+    def valid(value: object, fallback: float) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return fallback
+        try:
+            floor = float(value)
+        except (ValueError, OverflowError):
+            return fallback
+        return floor if floor >= 0 and math.isfinite(floor * 1024**3) else fallback
+
+    return max(valid(os.environ.get("DISK_FLOOR_GIB"), 2.0), valid(recorded, 0.0), valid(override, 0.0))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -346,20 +369,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --heal, delete .cm-info/preview that have no matching weight",
     )
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--ui",
         action="store_true",
         help="Open local Win95 batch UI (default when no other args)",
     )
-    p.add_argument(
+    mode.add_argument(
         "--cli",
         action="store_true",
         help="Force CLI batch mode (no UI)",
     )
+    p.add_argument("--no-open", action="store_true", help="Start UI without opening a browser")
     p.add_argument(
         "--job-manifest",
         type=str,
-        default="",
         help="JSON job from UI (filters + selection)",
     )
     p.add_argument("--tag-include", type=str, default=None, help="Comma tags include")
@@ -440,25 +464,44 @@ def _main(argv: list[str] | None = None) -> int:
     load_dotenv()  # also allow exported env vars / parent .env
 
     raw = list(argv) if argv is not None else list(sys.argv[1:])
-    want_ui = False
-    if not raw or raw == ["--ui"] or (raw and raw[0] == "--ui"):
-        want_ui = True
-    if raw and raw[0] == "--cli":
-        raw = raw[1:]
-        want_ui = False
-    elif raw and any(
-        a.startswith("-") and a not in {"--ui", "--no-open"} for a in raw
-    ):
-        want_ui = False
-    if want_ui:
+    # Parse before dispatch. Stripping --cli hid mode conflicts and turned
+    # a browser request into a download of the whole damn catalog.
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if not raw or args.ui or args.no_open:
+        if any(arg not in {"--ui", "--no-open"} for arg in raw):
+            parser.error("UI mode only accepts --ui and --no-open")
         from civitmatrix.ui.server import run_ui
 
-        open_browser = "--no-open" not in raw
-        return run_ui(open_browser=open_browser)
-
-    args = build_parser().parse_args(raw)
+        return run_ui(open_browser=not args.no_open)
 
     logs_dir = root / "logs"
+    job_manifest: dict = {}
+    selection_map = None
+    if args.job_manifest is not None:
+        import json
+        from civitmatrix.model_filters import parse_selection
+
+        try:
+            job_manifest = json.loads(Path(args.job_manifest).read_text(encoding="utf-8"))
+            selection_map = parse_selection(job_manifest, legacy_batch=True)
+        except (OSError, ValueError, RecursionError):
+            RunLogger(logs_dir).log("ERROR: invalid job manifest or model/version selection")
+            return 2
+
+    # A retry snapshot has no selection because the journal owns it. Mistaking
+    # it for a legacy filter-only manifest would fetch the whole damn catalog.
+    retry_only = "retryOnly" in job_manifest
+    if retry_only and (
+        job_manifest["retryOnly"] is not True or not args.retry_failed
+        or args.allow_deletions or args.skip_verify or args.resume_partials is False
+        or args.heal or args.categorize or args.import_sm_manifest or args.sm_parity
+        or args.strip_swarm_thumbnails or args.fix_swarm_architecture
+        or args.cancel or args.pause or args.resume or args.status
+    ):
+        RunLogger(logs_dir).log("ERROR: retry-only manifest requires a verified --retry-failed batch")
+        return 2
+
     if args.status:
         return print_status_cli(logs_dir, logs_dir / "job.json", as_json=args.json)
     if args.cancel:
@@ -566,18 +609,6 @@ def _main(argv: list[str] | None = None) -> int:
             logger.log(f"ERROR: {e}")
             return 2
 
-    job_manifest: dict = {}
-    selection_map: dict[int, list] = {}
-    if args.job_manifest:
-        import json
-
-        job_manifest = json.loads(Path(args.job_manifest).read_text(encoding="utf-8"))
-        for row in job_manifest.get("selection") or []:
-            try:
-                selection_map[int(row["modelId"])] = list(row.get("versionIds") or ["latest"])
-            except (KeyError, TypeError, ValueError):
-                continue
-
     def resolve(cli_value, key, default):
         # Presence, rather than truthiness, preserves explicit clearing values.
         if cli_value is not None:
@@ -594,6 +625,8 @@ def _main(argv: list[str] | None = None) -> int:
             return list(value)
         return parse_csv_list(value)
 
+    # A saved preview must stay dry even when replayed without the UI's argv.
+    dry_run = args.dry_run or bool(job_manifest.get("dryRun"))
     library_cleanup = bool(resolve(args.library_cleanup, "libraryCleanup", True))
     keep_old_versions = bool(resolve(args.keep_old_versions, "keepOldVersions", False))
     base_model = str(resolve(args.base_model, "baseModel", os.environ.get("BASE_MODEL", "Anima")))
@@ -629,11 +662,7 @@ def _main(argv: list[str] | None = None) -> int:
     if not out_dir.is_absolute():
         out_dir = (root / out_dir).resolve()
     concurrency = args.concurrency or int(os.environ.get("MAX_CONCURRENT", "2"))
-    match_base = (
-        args.match_base_version
-        if args.match_base_version is not None
-        else _env_bool("MATCH_BASE_VERSION", True)
-    )
+    match_base = bool(resolve(args.match_base_version, "matchBaseVersion", _env_bool("MATCH_BASE_VERSION", True)))
     if is_all_filter(base_model):
         match_base = False
 
@@ -652,18 +681,21 @@ def _main(argv: list[str] | None = None) -> int:
         if args.skip_verify is not None
         else _env_bool("SKIP_VERIFY", False)
     )
-    write_swarm = (
-        args.write_swarm
-        if args.write_swarm is not None
-        else _env_bool("WRITE_SWARM", False)
-    )
-    if args.disk_floor_gib is not None:
+    if retry_only:
+        # Replay without the UI's argv still resumes, verifies and cannot
+        # promote a cleanup opt-out into deletion authority.
+        resume_partials = True
+        skip_verify = False
+        keep_old_versions = keep_old_versions or bool(job_manifest.get("keepOldVersions"))
+        library_cleanup = (library_cleanup and job_manifest.get("libraryCleanup") is True
+                           and not _env_bool("SKIP_VERIFY", False))
+    write_swarm = resolve(args.write_swarm, "writeSwarm", _env_bool("WRITE_SWARM", False)) is True
+    if retry_only:
+        disk_floor_gib = _retry_disk_floor(job_manifest.get("diskFloorGib"), args.disk_floor_gib)
+    elif args.disk_floor_gib is not None:
         disk_floor_gib = float(args.disk_floor_gib)
     else:
-        try:
-            disk_floor_gib = float(os.environ.get("DISK_FLOOR_GIB", "2"))
-        except ValueError:
-            disk_floor_gib = 2.0
+        disk_floor_gib = _env_disk_floor()
 
     from civitmatrix.rate_limit import mib_per_sec_to_bytes, parse_rate_limit_mib
 
@@ -683,13 +715,13 @@ def _main(argv: list[str] | None = None) -> int:
             client=client,
             out_dir=out_dir,
             logger=logger,
-            dry_run=args.dry_run,
+            dry_run=dry_run,
             purge_orphans=bool(args.purge_orphans),
             keep_partials=keep_partials,
             refresh_sidecars=bool(args.refresh_sidecars),
             write_swarm=write_swarm,
             allow_deletions=bool(args.allow_deletions),
-            library_cleanup=library_cleanup,
+            library_cleanup=library_cleanup and not skip_verify,
             keep_old_versions=keep_old_versions,
         )
     return run_batch(
@@ -702,7 +734,7 @@ def _main(argv: list[str] | None = None) -> int:
         nsfw=nsfw,
         match_base_version=match_base,
         concurrency=concurrency,
-        dry_run=args.dry_run,
+        dry_run=dry_run,
         limit=args.limit,
         retry_failed=args.retry_failed,
         keep_partials=keep_partials,
@@ -727,9 +759,10 @@ def _main(argv: list[str] | None = None) -> int:
         min_likes=min_likes,
         base_only=base_only,
         max_nsfw_level=max_nsfw_level,
-        selection_map=selection_map,
+        # A retry inherits options, not every successful pick in the old manifest.
+        selection_map=None if args.retry_failed else selection_map,
         write_swarm=write_swarm,
-        update_only=bool(args.update_only),
+        update_only=args.update_only or bool(job_manifest.get("updateOnly")),
     )
 
 
